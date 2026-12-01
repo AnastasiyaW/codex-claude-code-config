@@ -1256,13 +1256,31 @@ def agent_b_claude(diff: str) -> dict | None:
     # blocked public pushes three times in Sept-Oct, so the logins are only the fallback.
     attempts = [(API_KEY_CONFIG_DIR, key, f"API credits {org}") for org, key in fallback_api_keys()]
     attempts += [(d, None, d or "main login") for d in [None] + fallback_config_dirs()]
+    r = None
     for config_dir, api_key, label in attempts:
-        r = _agent_b_call(claude, prompt, config_dir, api_key)
-        if r.returncode == 0 or not _QUOTA_RE.search((r.stdout or "") + (r.stderr or "")):
+        # A hung account is an unavailable account, not a crash of the scan: measured 2026-12-01, one
+        # login timed out after 120 s and the uncaught TimeoutExpired refused the push before the other
+        # accounts and Gemini were asked. With no verdict from anyone the result is still None.
+        try:
+            r = _agent_b_call(claude, prompt, config_dir, api_key)
+        except subprocess.TimeoutExpired as exc:
+            r = None
+            print(f"[pre-push] Agent B: {label} timed out after {exc.timeout} s; trying the next configured login",
+                  file=sys.stderr)
+            continue
+        # A reply that already carries a verdict is never skipped for the next account, even with a
+        # quota phrase and a non-zero exit: a BLOCK stays a BLOCK.
+        if (r.returncode == 0 or parse_verdict(r.stdout or "") is not None
+                or not _QUOTA_RE.search((r.stdout or "") + (r.stderr or ""))):
             break
         print(f"[pre-push] Agent B: {label} is out of quota or logged out; trying the next configured login",
               file=sys.stderr)
+    if r is None:
+        return None
     if r.returncode != 0:
+        verdict = parse_verdict(r.stdout or "")
+        if verdict is not None and verdict["verdict"] == "BLOCK":
+            return verdict
         # Distinguish "found but errored" (e.g. not logged in) from "not found",
         # so the failure is legible instead of mislabeled as missing.
         first = (r.stdout or r.stderr or "").strip().splitlines()
@@ -1292,9 +1310,11 @@ def parse_verdict(out: str) -> dict | None:
 # A usage limit, an empty API balance or an expired login is an account state, not a verdict.
 # Measured 2026-10-15: the main login answered "Your organization has disabled Claude subscription
 # access for Claude Code" while the whiskers login still reviewed fine. 2026-11-11: whiskers answered
-# "OAuth session expired" and the loop stopped before blackdesign, which reviewed fine.
+# "OAuth session expired" and the loop stopped before blackdesign, which reviewed fine. 2026-12-01: the
+# main login answered "Claude Code can't use your Claude subscription, usually because a payment is past due".
 _QUOTA_RE = re.compile(r"hit your (weekly|daily|usage) limit|usage limit|Credit balance is too low"
-                       r"|disabled Claude subscription access|OAuth session expired|Not logged in", re.I)
+                       r"|disabled Claude subscription access|OAuth session expired|Not logged in"
+                       r"|payment is past due|can['’]t use your Claude subscription", re.I)
 
 
 def fallback_config_dirs() -> list[str]:
@@ -1659,6 +1679,61 @@ def self_test() -> int:
             check("only an expired login left -> no verdict (fail-closed)", agent_b_claude("fixture"), None)
             check("a real refusal is not an account state",
                   bool(_QUOTA_RE.search('{"verdict": "BLOCK", "reason": "key"}')), False)
+            check("past-due subscription counts as account state",
+                  bool(_QUOTA_RE.search("Claude Code can't use your Claude subscription, "
+                                        "usually because a payment is past due")), True)
+            check("curly apostrophe also counts; a missing one does not",
+                  [bool(_QUOTA_RE.search(f"can{a}t use your Claude subscription")) for a in ("’", "X")],
+                  [True, False])
+
+            def past_due_then_ok(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-ok":
+                    return subprocess.CompletedProcess(cmd, 0, '{"verdict": "SAFE", "reason": "fixture"}', "")
+                return subprocess.CompletedProcess(
+                    cmd, 1, "Claude Code can't use your Claude subscription, usually because a payment is past due", "")
+            fallback_config_dirs = lambda: ["d-ok"]
+            run = past_due_then_ok
+            check("a past-due main login moves on to the next login",
+                  agent_b_claude("fixture") or {}, {"verdict": "SAFE", "reason": "fixture"})
+
+            def hang_then(ok_dir: str | None):
+                def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                    if ok_dir is not None and kw["env"].get("CLAUDE_CONFIG_DIR") == ok_dir:
+                        return subprocess.CompletedProcess(cmd, 0, '{"verdict": "BLOCK", "reason": "key"}', "")
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                return fake
+            fallback_config_dirs = lambda: ["d-hang", "d-ok"]
+            run = hang_then("d-ok")
+            check("a timed-out login moves on to the next login",
+                  agent_b_claude("fixture"), {"verdict": "BLOCK", "reason": "key"})
+            run = hang_then(None)
+            check("every login timed out -> no verdict (fail-closed), not a crash", agent_b_claude("fixture"), None)
+
+            def quota_then_hang(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-hang":
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+            fallback_config_dirs = lambda: ["d-hang"]
+            run = quota_then_hang
+            check("quota then timeout -> no verdict (no stale reply)", agent_b_claude("fixture"), None)
+
+            def block_with_quota_words(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-ok":
+                    return subprocess.CompletedProcess(cmd, 0, '{"verdict": "SAFE", "reason": "fixture"}', "")
+                return subprocess.CompletedProcess(
+                    cmd, 1, '{"verdict": "BLOCK", "reason": "diff says payment is past due"}', "")
+            fallback_config_dirs = lambda: ["d-ok"]
+            run = block_with_quota_words
+            check("a BLOCK quoting an account phrase stays BLOCK, no SAFE from the next login",
+                  agent_b_claude("fixture"), {"verdict": "BLOCK", "reason": "diff says payment is past due"})
+            def other_error_then_ok(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-ok":
+                    return subprocess.CompletedProcess(cmd, 0, '{"verdict": "SAFE", "reason": "fixture"}', "")
+                return subprocess.CompletedProcess(cmd, 1, "Error: payment API returned 500", "")
+            fallback_config_dirs = lambda: ["d-ok"]
+            run = other_error_then_ok
+            check("negative control: an unknown error is not an account state; no SAFE from a later login",
+                  agent_b_claude("fixture"), None)
 
             print("Gemini fallback:")
             global find_agy
