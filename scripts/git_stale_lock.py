@@ -110,6 +110,10 @@ def find_locks(gdir: Path) -> list[Path]:
     refs = gdir / "refs"
     if refs.is_dir():
         locks += [p for p in refs.rglob("*.lock") if p.is_file()]
+    # `git maintenance` locks here; a killed run left one 8 days on knowledge-space (2026-12-02)
+    maintenance = gdir / "objects" / "maintenance.lock"
+    if maintenance.is_file():
+        locks.append(maintenance)
     return sorted(locks)
 
 
@@ -550,6 +554,12 @@ def self_test() -> int:
             failures.append("stale lock with no possible owner was not removed")
         if list((repo / ".git").glob("index.lock.stale-*")):
             failures.append("tombstone left behind")
+
+        maint = repo / ".git" / "objects" / "maintenance.lock"
+        maint.write_bytes(b"")
+        os.utime(maint, (old, old))
+        if run(repo, True, 600, no_procs) != 0 or maint.exists():
+            failures.append("stale objects/maintenance.lock was not found and removed")
 
         if run(Path(td), True, 600, no_procs) != 2:
             failures.append("non-repo was not UNKNOWN")
