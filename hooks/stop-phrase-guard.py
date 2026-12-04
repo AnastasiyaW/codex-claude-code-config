@@ -1580,7 +1580,7 @@ def _self_test() -> int:
     push = "git " + "push origin main"
     for label, text, want in (
         ("a repo name with a user nearby",
-         "Репозитория `happyin-app/seamguard` пока нет (404). Пользователь видит ошибку.", None),
+         "Репозитория `example-org/seamguard` пока нет (404). Пользователь видит ошибку.", None),
         ("branch names in a report",
          "Коммит совпадает с веткой `claude/system-map-reanchor-20260927` и "
          "`codex/release-service-installer-integration-20260930`; open вопросов нет.", None),
