@@ -64,9 +64,16 @@ check("no chronicle -> silent (narrow)", "CHRONICLE" not in out and "[precompact
 out = case("codex-auto", 30)
 check("auto-draft slug is ignored", "CHRONICLE" not in out, out)
 
+with tempfile.TemporaryDirectory() as temp:
+    root = pathlib.Path(temp)
+    make_hub(root, "alpha", None)
+    (root / ".claude" / "chronicles").write_text("not a folder", encoding="utf-8")
+    real_reminder_failure = run(root)
+check("reminder fault keeps the handoff check", "[precompact] OK" in real_reminder_failure, real_reminder_failure)
+
 if FAILS:
     print("FAIL")
     for f in FAILS:
         print("  " + f)
     sys.exit(1)
-print("OK: 4 cases")
+print("OK: 5 cases")

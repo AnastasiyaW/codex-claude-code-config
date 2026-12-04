@@ -69,6 +69,9 @@ MACHINE_PREFIXES = (
     "[SYSTEM NOTIFICATION",
     "Caveat: The messages below were generated",
 )
+# Only kinds seen carrying machine text; an unknown kind is kept, because a lost
+# correction costs more than one extra turn for the distill pass to skip.
+MACHINE_ORIGIN_KINDS = {"peer", "plugin"}  # observed in 25 transcripts, 2026-12-04
 MACHINE_PREFIX_RE = re.compile(r"^The [\w .-]{1,40} plugin sent a message:")
 
 
@@ -82,7 +85,7 @@ def is_machine_turn(obj: dict, text: str) -> bool:
     if obj.get("isMeta") or obj.get("isCompactSummary"):
         return True
     origin = obj.get("origin")
-    if isinstance(origin, dict) and origin.get("kind") and origin.get("kind") != "human":
+    if isinstance(origin, dict) and origin.get("kind") in MACHINE_ORIGIN_KINDS:
         return True
     return text.startswith(MACHINE_PREFIXES) or bool(MACHINE_PREFIX_RE.match(text))
 
@@ -188,12 +191,13 @@ def _self_test() -> int:
                 json.dumps({"type": "user", "message": {"role": "user", "content": "This session is being continued from a previous conversation ..."}}),
                 json.dumps({"type": "user", "message": {"role": "user", "content": "The demo plugin sent a message: x"}}),
                 json.dumps({"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "always use Z"}}),
+                json.dumps({"type": "user", "origin": {"kind": "keyboard"}, "message": {"role": "user", "content": "unknown kind is kept"}}),
             ]
         ),
         encoding="utf-8",
     )
     got = extract_user_turns(str(tx))
-    assert got == ["do X", "no, do Y", "always use Z"], f"extract human turns only: {got}"
+    assert got == ["do X", "no, do Y", "always use Z", "unknown kind is kept"], f"extract human turns only: {got}"
     FEEDBACK_DIR = tmp
     QUEUE_PATH = tmp / "queue.jsonl"
     PROCESSED_PATH = tmp / "processed.jsonl"
