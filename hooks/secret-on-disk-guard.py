@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PreToolUse (Bash, Write, Edit, MultiEdit): no secret material in world-readable temp files.
 
-ADR-0007 F1 (happyin-workspace). Policy `secrets-as-data` lets agents use secrets freely; what it does not allow is
+ADR-0007 F1 (internal workspace repo). Policy `secrets-as-data` lets agents use secrets freely; what it does not allow is
 leaving them where any process on the host can read them. Measured 2026-10-24: a task script pulled a prod
 encryption key out of `docker inspect` and wrote it into `/tmp/<dir>/proof.env` with default permissions — found
 only because an unrelated review happened to read that file.
