@@ -1,8 +1,8 @@
 {
   "lockfile_version": 2,
-  "generated_at": "2026-12-04T12:24:53+00:00",
+  "generated_at": "2026-12-04T19:20:24+00:00",
   "skill_count": 60,
-  "aggregate_hash": "sha256:001cbee0629576e2ee344e3ab03a625036e1a821dacac9c66f11c94027b46d35",
+  "aggregate_hash": "sha256:26b5cab0890112d7f730a5213f201f377a74556da4df8490e34c29c44cecdc73",
   "skills": {
     "agent-harness-design": {
       "content_hash": "sha256:cfd4aaf33edb057442c681fd09dcc808ff9baa6b2717930724413dda595738e3",
@@ -718,8 +718,8 @@
       ]
     },
     "writing/owner-voice": {
-      "content_hash": "sha256:1bbbb6d05967471aaa384aa4d1f5f717befd8f86e43946ab690c856007e12c61",
-      "size_bytes": 6019,
+      "content_hash": "sha256:8caf38779606463feeb8f2f94bcf694ba84cb5530a9ef0f01b43e1bb35f39e77",
+      "size_bytes": 6621,
       "file_count": 1,
       "files": [
         "SKILL.md"
