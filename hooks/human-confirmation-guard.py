@@ -2891,6 +2891,16 @@ def _claude_limit(path: str) -> str | None:
 ROOT_FILE = "a file directly in a drive root - the owner must name its full path herself"
 DRIVE_CHILD = "an entry inside a folder in a drive root - the owner must name its full path herself"
 SERVER_CHILD = "a folder one level below / on a server - the owner must name its full path herself"
+SERVER_APP_DATA = "an application's data deep under /var/lib on a server - the owner must name its full path herself"
+# Owner 2026-12-05 («удали /var/lib/ci-runner/vmstore/vm-01/golden/warm-old» was refused as a
+# protected location). Inside ssh only, at least two levels below the application's folder. Package managers,
+# init, containers, databases, VM disks and network identity stay a hard limit.
+SERVER_APP_DATA_PATH = re.compile(
+    r"^/var/lib/(?!(?:dpkg|apt|rpm|dnf|yum|pacman|portage|snapd|flatpak|systemd|dbus|polkit-1|sudo|pam|ucf|"
+    r"private|machines|grub|docker|containerd|containers|kubelet|etcd|lxd|lxc|incus|libvirt|qemu|"
+    r"postgresql|pgsql|mysql|mariadb|mongodb|redis|influxdb|clickhouse|elasticsearch|cassandra|"
+    r"tailscale|NetworkManager|dhcp|letsencrypt|ssl|cloud|boltd)(?:/|$))[^/]+/[^/]+/[^/]+",
+    re.IGNORECASE)
 REMOTE_DRIVE_ROOT = "a folder directly in a drive root of a remote Windows host - the owner must name its full path herself"
 REMOTE_APP = "an application's files on a remote Windows host - her own words or a yes to the Удаление block must name the full path"
 # Owner 2026-11-07 («Поправь хук»: a trojan's files on a Windows host stayed after her «да»). Inside ssh only.
@@ -2953,6 +2963,8 @@ def target_hard_limit(target: str, recursive: bool = False, server: bool = False
         if remote and REMOTE_APP_PATH.match(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE) \
                 and not _claude_limit(t):
             return REMOTE_APP
+        if remote and SERVER_APP_DATA_PATH.match(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE):
+            return SERVER_APP_DATA
         return "protected location"
     claude = _claude_limit(t) or (wsl and _claude_limit(f"{wsl.group(1)}:{wsl.group(2) or '/'}"))
     if claude:
@@ -3300,10 +3312,10 @@ def _approve(targets: list[tuple[str, bool]], named_in: str, from_phrase: bool,
             if not _named(own, _norm(t).rstrip("/").lower()):
                 return False, f"{t}: hard limit ({why})"
             extra = {**(extra or {}), "action": "remote-app"}
-        elif why == SERVER_CHILD:
+        elif why in (SERVER_CHILD, SERVER_APP_DATA):
             if not _named(prompt.replace("\\", "/"), _norm(t).rstrip("/")):
                 return False, f"{t}: hard limit ({why})"
-            extra = {**(extra or {}), "action": "server-child"}
+            extra = {**(extra or {}), "action": "server-child" if why == SERVER_CHILD else "server-app-data"}
         elif why in (ROOT_FILE, DRIVE_CHILD):
             # owner 2026-11-01: for DRIVE_CHILD a bare yes to my answer that lists the full path counts too
             own = (named_in if why == DRIVE_CHILD or owner_list else prompt).replace("\\", "/").lower()
