@@ -27,9 +27,22 @@ class ServerAppData(unittest.TestCase):
     def setUp(self) -> None:
         self.work = Path(tempfile.mkdtemp(prefix="hcg-server-app-data-"))
         hcg.APPROVAL_LOG = self.work / "audit.jsonl"
+        self.saved = hcg.SERVER_APP_DATA_DIRS
+        hcg.SERVER_APP_DATA_DIRS = frozenset({"ci-runner", "myapp"})
 
     def tearDown(self) -> None:
+        hcg.SERVER_APP_DATA_DIRS = self.saved
         shutil.rmtree(self.work, ignore_errors=True)
+
+    def test_unlisted_app_and_double_slash_refused(self) -> None:
+        # review 2026-12-06: databases and VM disks under names a denylist would miss
+        for p in ("/var/lib/mongo/x/y", "/var/lib/postgres/data/base", "/var/lib/vz/images/100",
+                  "/var/lib/ceph/osd/ceph-0", "/var/lib/barman/pg/base", "/var/lib/rancher/k3s/server"):
+            self.assertFalse(self.ok(f"ssh h '{RM} {p}'", f"удали {p}"), p)
+        for p in ("/var//lib/docker/a/b", "/var//lib/postgresql/16/main"):
+            self.assertFalse(self.ok(f"ssh h '{RM} {p}'", f"удали {p}"), p)
+        hcg.SERVER_APP_DATA_DIRS = frozenset()
+        self.assertFalse(self.ok(f"ssh h '{RM} {WARM}'", f"удали {WARM}"))                         # no config
 
     def event(self, prompt: str, answer: str = "") -> dict:
         rows = []

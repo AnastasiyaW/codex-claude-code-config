@@ -355,7 +355,8 @@ def _norm(target: str) -> str:
     m = re.match(r"^/([a-zA-Z])(?=/|$)", s)  # git-bash /d/tmp -> D:/tmp
     if m:
         s = f"{m.group(1).upper()}:{s[2:] or '/'}"
-    return s
+    # review 2026-12-06: "/var//lib/docker" slipped past PROTECTED; a leading "//" stays (UNC check)
+    return s[:1] + re.sub(r"/{2,}", "/", s[1:]) if s.startswith("/") and not s.startswith("//") else s
 
 
 def _temp_roots() -> list[str]:
@@ -2892,15 +2893,17 @@ ROOT_FILE = "a file directly in a drive root - the owner must name its full path
 DRIVE_CHILD = "an entry inside a folder in a drive root - the owner must name its full path herself"
 SERVER_CHILD = "a folder one level below / on a server - the owner must name its full path herself"
 SERVER_APP_DATA = "an application's data deep under /var/lib on a server - the owner must name its full path herself"
-# Owner 2026-12-05 («удали /var/lib/ci-runner/vmstore/vm-01/golden/warm-old» was refused as a
-# protected location). Inside ssh only, at least two levels below the application's folder. Package managers,
-# init, containers, databases, VM disks and network identity stay a hard limit.
-SERVER_APP_DATA_PATH = re.compile(
-    r"^/var/lib/(?!(?:dpkg|apt|rpm|dnf|yum|pacman|portage|snapd|flatpak|systemd|dbus|polkit-1|sudo|pam|ucf|"
-    r"private|machines|grub|docker|containerd|containers|kubelet|etcd|lxd|lxc|incus|libvirt|qemu|"
-    r"postgresql|pgsql|mysql|mariadb|mongodb|redis|influxdb|clickhouse|elasticsearch|cassandra|"
-    r"tailscale|NetworkManager|dhcp|letsencrypt|ssl|cloud|boltd)(?:/|$))[^/]+/[^/]+/[^/]+",
-    re.IGNORECASE)
+# Owner 2026-12-05 («удали /var/lib/ci-runner/vmstore/vm-01/golden/warm-old» was refused as a protected
+# location). Inside ssh only, at least two levels below an application folder that the local config lists
+# (`server_app_data_dirs`): an allowlist, because a denylist misses databases and VM disks under other names
+# (review 2026-12-06: mongo, postgres, vz, ceph, barman ...). Private folder names stay out of this file.
+SERVER_APP_DATA_DIRS = frozenset(
+    c for c in (_CFG.get("server_app_data_dirs") or []) if isinstance(c, str) and re.fullmatch(r"[\w.-]+", c))
+
+
+def _server_app_data(t: str) -> bool:
+    m = re.match(r"^/var/lib/([^/]+)/[^/]+/[^/]+", t)
+    return bool(m and m.group(1) in SERVER_APP_DATA_DIRS)
 REMOTE_DRIVE_ROOT = "a folder directly in a drive root of a remote Windows host - the owner must name its full path herself"
 REMOTE_APP = "an application's files on a remote Windows host - her own words or a yes to the Удаление block must name the full path"
 # Owner 2026-11-07 («Поправь хук»: a trojan's files on a Windows host stayed after her «да»). Inside ssh only.
@@ -2963,7 +2966,7 @@ def target_hard_limit(target: str, recursive: bool = False, server: bool = False
         if remote and REMOTE_APP_PATH.match(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE) \
                 and not _claude_limit(t):
             return REMOTE_APP
-        if remote and SERVER_APP_DATA_PATH.match(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE):
+        if remote and _server_app_data(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE):
             return SERVER_APP_DATA
         return "protected location"
     claude = _claude_limit(t) or (wsl and _claude_limit(f"{wsl.group(1)}:{wsl.group(2) or '/'}"))
