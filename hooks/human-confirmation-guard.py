@@ -356,6 +356,8 @@ def _norm(target: str) -> str:
     if m:
         s = f"{m.group(1).upper()}:{s[2:] or '/'}"
     # review 2026-12-06: "/var//lib/docker" slipped past PROTECTED; a leading "//" stays (UNC check)
+    if re.match(r"^[A-Za-z]:/", s):  # same gap on drives: "C://Windows//System32"
+        return s[:3] + re.sub(r"/{2,}", "/", s[3:]).lstrip("/")
     return s[:1] + re.sub(r"/{2,}", "/", s[1:]) if s.startswith("/") and not s.startswith("//") else s
 
 

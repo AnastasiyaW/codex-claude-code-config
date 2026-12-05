@@ -44,6 +44,11 @@ class ServerAppData(unittest.TestCase):
         hcg.SERVER_APP_DATA_DIRS = frozenset()
         self.assertFalse(self.ok(f"ssh h '{RM} {WARM}'", f"удали {WARM}"))                         # no config
 
+    def test_drive_double_slash_still_protected(self) -> None:
+        # re-review 2026-12-06: repeated slashes after a drive letter slipped past PROTECTED
+        for p in ("C://Windows//System32/drivers/x", "/c//Windows/System32/x", "C:///Windows/System32"):
+            self.assertIsNotNone(hcg.target_hard_limit(p, True), p)
+
     def event(self, prompt: str, answer: str = "") -> dict:
         rows = []
         if answer:
