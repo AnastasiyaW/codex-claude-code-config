@@ -355,7 +355,10 @@ def _norm(target: str) -> str:
     m = re.match(r"^/([a-zA-Z])(?=/|$)", s)  # git-bash /d/tmp -> D:/tmp
     if m:
         s = f"{m.group(1).upper()}:{s[2:] or '/'}"
-    return s
+    # review 2026-12-06: "/var//lib/docker" slipped past PROTECTED; a leading "//" stays (UNC check)
+    if re.match(r"^[A-Za-z]:/", s):  # same gap on drives: "C://Windows//System32"
+        return s[:3] + re.sub(r"/{2,}", "/", s[3:]).lstrip("/")
+    return s[:1] + re.sub(r"/{2,}", "/", s[1:]) if s.startswith("/") and not s.startswith("//") else s
 
 
 def _temp_roots() -> list[str]:
@@ -2891,6 +2894,18 @@ def _claude_limit(path: str) -> str | None:
 ROOT_FILE = "a file directly in a drive root - the owner must name its full path herself"
 DRIVE_CHILD = "an entry inside a folder in a drive root - the owner must name its full path herself"
 SERVER_CHILD = "a folder one level below / on a server - the owner must name its full path herself"
+SERVER_APP_DATA = "an application's data deep under /var/lib on a server - the owner must name its full path herself"
+# Owner 2026-12-05 («удали /var/lib/ci-runner/vmstore/vm-01/golden/warm-old» was refused as a protected
+# location). Inside ssh only, at least two levels below an application folder that the local config lists
+# (`server_app_data_dirs`): an allowlist, because a denylist misses databases and VM disks under other names
+# (review 2026-12-06: mongo, postgres, vz, ceph, barman ...). Private folder names stay out of this file.
+SERVER_APP_DATA_DIRS = frozenset(
+    c for c in (_CFG.get("server_app_data_dirs") or []) if isinstance(c, str) and re.fullmatch(r"[\w.-]+", c))
+
+
+def _server_app_data(t: str) -> bool:
+    m = re.match(r"^/var/lib/([^/]+)/[^/]+/[^/]+", t)
+    return bool(m and m.group(1) in SERVER_APP_DATA_DIRS)
 REMOTE_DRIVE_ROOT = "a folder directly in a drive root of a remote Windows host - the owner must name its full path herself"
 REMOTE_APP = "an application's files on a remote Windows host - her own words or a yes to the Удаление block must name the full path"
 # Owner 2026-11-07 («Поправь хук»: a trojan's files on a Windows host stayed after her «да»). Inside ssh only.
@@ -2953,6 +2968,8 @@ def target_hard_limit(target: str, recursive: bool = False, server: bool = False
         if remote and REMOTE_APP_PATH.match(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE) \
                 and not _claude_limit(t):
             return REMOTE_APP
+        if remote and _server_app_data(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE):
+            return SERVER_APP_DATA
         return "protected location"
     claude = _claude_limit(t) or (wsl and _claude_limit(f"{wsl.group(1)}:{wsl.group(2) or '/'}"))
     if claude:
@@ -3300,10 +3317,10 @@ def _approve(targets: list[tuple[str, bool]], named_in: str, from_phrase: bool,
             if not _named(own, _norm(t).rstrip("/").lower()):
                 return False, f"{t}: hard limit ({why})"
             extra = {**(extra or {}), "action": "remote-app"}
-        elif why == SERVER_CHILD:
+        elif why in (SERVER_CHILD, SERVER_APP_DATA):
             if not _named(prompt.replace("\\", "/"), _norm(t).rstrip("/")):
                 return False, f"{t}: hard limit ({why})"
-            extra = {**(extra or {}), "action": "server-child"}
+            extra = {**(extra or {}), "action": "server-child" if why == SERVER_CHILD else "server-app-data"}
         elif why in (ROOT_FILE, DRIVE_CHILD):
             # owner 2026-11-01: for DRIVE_CHILD a bare yes to my answer that lists the full path counts too
             own = (named_in if why == DRIVE_CHILD or owner_list else prompt).replace("\\", "/").lower()
