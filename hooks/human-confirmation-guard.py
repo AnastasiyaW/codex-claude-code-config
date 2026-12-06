@@ -894,7 +894,10 @@ IMAGE_INTENT = re.compile(
     r"убери(?:те)?|убирай(?:те)?|снеси(?:те)?|сноси(?:те)?)\b"
     r"|\bclean\b|\bremove\b|\bdelete\b|\bprune\b", re.IGNORECASE)
 IMAGE_MENTION = re.compile(r"образ|\bimages?\b", re.IGNORECASE)
-IMAGE_REF = r"[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})"
+# A full `sha256:<64 hex>` id is exact too (owner 2026-12-06, unnamed images have no tag); a short or prefix
+# id is not: docker matches it against any image starting with it.
+IMAGE_REF = (r"(?:sha256:[0-9a-f]{64}(?![0-9A-Za-z_.-])|(?!sha256:)[a-z0-9][a-z0-9._/-]*"
+             r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64}))")
 # Read-only commands allowed beside an image removal; anything else (sh, tee, python) -> refuse.
 # Owner 2026-11-17 ("да, поправь хук"): activity-journal-guard demands the journal call in the same
 # command as the change. The journal scripts named in the local config (`journal_log_scripts`, absolute
@@ -916,6 +919,12 @@ def _image_rm_companion(journal_scripts: tuple[str, ...]) -> re.Pattern:
 
 
 IMAGE_RM_COMPANION = _image_rm_companion(JOURNAL_LOG_SCRIPTS)
+# Owner 2026-12-06 ("да, поправь хук"): removing dangling images one id at a time only exposes the untagged parent
+# (261 removed, 252 new dangling). A dangling-only prune clears the whole chain; it never touches tagged images or
+# images a container uses. Only `docker image prune -f|--force`: no -a/--all, no --filter, and only on her own words
+# about unnamed images (a bare yes or a general "clean images" does not count).
+IMAGE_PRUNE_SEGMENT = re.compile(r"(?:sudo\s+)?docker\s+image\s+prune\s+(?:-f|--force)(?:\s+2>&1)?\s*;?")
+DANGLING_MENTION = re.compile(r"безымянн|без\s+имени|висящ|неименованн|dangling|untagged|<none>", re.IGNORECASE)
 # A plain `ssh host 'cmd'` / `ssh host "cmd"`: no options, host of safe characters only.
 # Only options that cannot run anything locally are allowed (no ProxyCommand/-F/-J/Include/Match).
 # `tailscale ssh` is the route ssh-connection-guard requires for our VMs (owner 2026-11-18: a named stop on a VM
@@ -2286,6 +2295,11 @@ def image_rm_only(cmd: str) -> bool:
     return _only_segments(cmd, IMAGE_RM_SEGMENT, IMAGE_RM_COMPANION)
 
 
+def image_prune_only(cmd: str) -> bool:
+    """True when every destructive part of cmd (ssh unwrapped) is a dangling-only `docker image prune -f`."""
+    return _only_segments(cmd, IMAGE_PRUNE_SEGMENT, IMAGE_RM_COMPANION)
+
+
 def _only_segments(cmd: str, allowed: re.Pattern, companions: re.Pattern | None = None) -> bool:
     """companions: when given, every non-destructive segment must match it too (review 2026-10-12:
     an image removal piped into sh passed because harmless-looking tails were never inspected)."""
@@ -2460,6 +2474,26 @@ def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[boo
     except OSError:
         return False, "cannot write the approval audit record"
     return True, "process stop"
+
+
+def _image_prune_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[bool, str]:
+    """A dangling-only prune passes only on the owner's own request that names unnamed images."""
+    if CONFIRM_ONLY.fullmatch(prompt):
+        return False, "a bare 'yes' does not approve an image prune; the request must name unnamed images"
+    if NOT_A_GO.search(prompt):
+        return False, "the request negates, hesitates or asks a question"
+    if not (IMAGE_INTENT.search(prompt) and IMAGE_MENTION.search(prompt) and DANGLING_MENTION.search(prompt)):
+        return False, "the latest request does not ask to remove unnamed (dangling) images"
+    try:
+        APPROVAL_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with APPROVAL_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+                                 "session": event.get("session_id"), "action": "docker-image-prune-dangling",
+                                 "request": prompt[:300], "command": cmd[:500]},
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        return False, "cannot write the approval audit record"
+    return True, "dangling docker image prune"
 
 
 def _image_rm_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[bool, str]:
@@ -3205,6 +3239,8 @@ def _approved_by_owner(cmd: str, event: dict, prompt: str, answer: str, paths_pr
         ok, why = _image_rm_approval(cmd, prompt, answer, event)
         if ok:
             return ok, why
+    if image_prune_only(cmd):
+        return _image_prune_approval(cmd, prompt, answer, event)
     docker_targets = docker_rm_targets(cmd)
     if docker_targets:
         return _docker_rm_approval(docker_targets, cmd, prompt, answer, event)
