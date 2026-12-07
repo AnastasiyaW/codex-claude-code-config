@@ -156,6 +156,9 @@ GIT_COUNT = ["git", "--no-replace-objects", f"--attr-source={EMPTY_TREE}", "-c",
 COUNT_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_LAZY_FETCH": "1"}
 
 
+GIT_STEERING = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_COMMON_DIR"})
+
+
 def count_env() -> dict[str, str]:
     return {**{k: v for k, v in os.environ.items()
                if not k.upper().startswith("GIT_") and k.upper() not in {"GH_HOST", "GH_REPO"}}, **COUNT_ENV}
@@ -416,7 +419,7 @@ def _count_overrides(root: Path) -> str | None:
     return None
 
 
-GITHUB_URL = re.compile(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+GITHUB_URL = re.compile(r"^(?:https://(?:[^@/\s]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
                         r"([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.I)
 
 
@@ -484,6 +487,10 @@ def _targets_origin(root: Path, args: list[str]) -> bool:
     # even when the slug matches (review 18).
     if os.environ.get("GH_HOST", "github.com").strip().lower() != "github.com":
         return False
+    # The hook reads config with GIT_* stripped; gh inherits them, so a session-level GIT_DIR or
+    # GIT_CONFIG_* would steer gh's remotes and @{push} away from what was read (review 19).
+    if any(k.upper() in GIT_STEERING or k.upper().startswith("GIT_CONFIG") for k in os.environ):
+        return False
     if repo:
         return _repo_is(repo, slug)
     return remotes.stdout.split() == ["origin"]
@@ -526,9 +533,10 @@ def _arg(args: list[str], *names: str) -> str | None:
     return value
 
 
-def gh_default_base(root: Path, branch: str) -> str | None:
+def gh_default_base(root: Path, branch: str, slug: str) -> str | None:
     """The base `gh pr create` takes without --base: the branch's gh-merge-base, else the
-    repository's default branch as origin reports it. None = not read (the caller refuses)."""
+    repository's default branch as GitHub reports it (gh reads the API; `ls-remote origin` follows
+    url.insteadOf to whatever origin points at, review 19). None = not read (the caller refuses)."""
     def git(*argv: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True,
                               timeout=30, stdin=subprocess.DEVNULL, env=count_env())
@@ -536,11 +544,15 @@ def gh_default_base(root: Path, branch: str) -> str | None:
         merge_base = git("config", "--get", f"branch.{branch}.gh-merge-base")
         if merge_base.returncode == 0 and merge_base.stdout.strip():
             return merge_base.stdout.strip()
-        head = git("ls-remote", "--symref", "origin", "HEAD")
+        if not slug:
+            return None
+        api = subprocess.run([shutil.which("gh") or "gh", "api", f"repos/{slug}", "--jq", ".default_branch"],
+                             cwd=str(root), capture_output=True, text=True, timeout=60,
+                             stdin=subprocess.DEVNULL, env=count_env())
     except (OSError, subprocess.SubprocessError):
         return None
-    found = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", head.stdout, re.M)
-    return found.group(1) if head.returncode == 0 and found else None
+    name = api.stdout.strip()
+    return name if api.returncode == 0 and re.fullmatch(r"[\w./-]+", name) else None
 
 
 def gh_default_head_is(root: Path, branch: str) -> bool:
@@ -930,7 +942,7 @@ def pr_gate(command: str, root: Path, policy: dict) -> None:
     elif head is None and not gh_default_head_is(root, current):
         problems.append(f"without --head gh would open it from the branch's push target, not {current}: "
                         f"pass --head {current} or push {current} to origin under its own name")
-    elif _arg(args, "--base", "-B") is None and (gh_base := gh_default_base(root, current)) != base:
+    elif _arg(args, "--base", "-B") is None and (gh_base := gh_default_base(root, current, origin_slug(root))) != base:
         # Without --base gh takes branch.<b>.gh-merge-base, then the default branch (review 16).
         problems.append(f"gh would open it against {gh_base or 'a base it reads from GitHub'}, the size "
                         f"is measured against {base}: pass --base {base}")
@@ -1263,17 +1275,24 @@ def on_tool(event: dict) -> None:
     cwd = Path(event.get("cwd") or ".")
     prefix = CD_PREFIX.match(command)
     bare_name = False
+    shell_mismatch = False
     if prefix:
+        raw = prefix.group(1)
+        shell_mismatch = (not prefix.group(0).rstrip().endswith("&&")
+                          or (tool == "Bash" and raw[:1] not in "'\"" and "\\" in raw)
+                          or (tool == "PowerShell" and re.match(r"^['\"]?/[a-zA-Z]/", raw) is not None))
         target = windows_path(prefix.group(1))
         # bash looks a bare relative name up in CDPATH first (review 18): only absolute or `.`-led.
         bare_name = not target.is_absolute() and not prefix.group(1).strip("'" + '"').startswith(".")
         cwd = target if target.is_absolute() else cwd / target
     if mentions_pr_create(command) and (
-            (prefix and (bare_name or not cwd.is_dir())) or (not prefix and CHANGE_DIR.match(command))):
+            (prefix and (bare_name or shell_mismatch or not cwd.is_dir()))
+            or (not prefix and CHANGE_DIR.match(command))):
         # `cd ~/repo`, `cd $HOME/repo`, `cd -`: the shell goes elsewhere than the literal path,
         # so the PR would be measured in another repository or not at all (review 16).
         block("Before `gh pr create`, change directory with `cd <absolute path or ./relative path> &&`: "
-              "no ~, $, %, `, `cd -` or a bare name (bash looks it up in CDPATH).")
+              "`&&`, not `;` (a failed cd would run gh in the old folder); a Windows path in quotes under "
+              "Bash, no /c/ paths under PowerShell; no ~, $, %, `, `cd -` or a bare name (CDPATH).")
     commit_gate(command, cwd)  # resolves its own target repo (`git -C other commit`)
     root = repo_root(cwd)
     if mentions_pr_create(command):

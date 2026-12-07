@@ -25,6 +25,10 @@ FAKE_GH = """import json, os, subprocess, sys
 args = sys.argv[1:]
 if args[:2] == ["pr", "list"]:
     print(os.environ.get("FAKE_GH_LIST", "[]"))
+elif args[:1] == ["api"] and "/git/ref/heads/" not in args[1]:
+    out = subprocess.run(["git", "--git-dir", os.environ["FAKE_GH_BARE"], "symbolic-ref", "--short", "HEAD"],
+                         capture_output=True, text=True)
+    print(os.environ.get("FAKE_GH_DEFAULT") or out.stdout.strip())
 elif args[:1] == ["api"]:
     branch = args[1].split("/git/ref/heads/", 1)[1]
     forged = json.loads(os.environ.get("FAKE_GH_REFS", "{}"))
@@ -245,7 +249,8 @@ class PrCreateTest(Gates):
         git(self.root.parent, "clone", "-q", str(self.root), str(other))
         self.commit_lines(30)
         self.extra_env["GIT_DIR"] = str(other / ".git")
-        self.assertIn("adds 30 lines, the cap is 20", self.create())
+        # gh would inherit GIT_DIR and read the other clone: refused, never measured there (review 19).
+        self.assertTrue(self.create().startswith("block:"))
 
     def test_a_repeated_head_takes_the_last_value(self) -> None:
         self.commit_lines(5)
@@ -507,6 +512,36 @@ class PrCreateTest(Gates):
         self.assertIn("CDPATH", self.bash(f"cd sub && {cmd}"))
         self.assertNotIn("CDPATH", self.bash(f"cd ./sub && {cmd}"))
 
+    def test_review_19_cd_separator_default_base_git_env_token_url(self) -> None:
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        cmd = f'gh pr create --title t --body-file "{path}" --head feature'
+        root = str(self.root)
+        # A failed cd before `;` runs gh in the old folder.
+        self.assertIn("change directory", self.bash(f'cd "{root}" ; {cmd} --base master'))
+        self.assertEqual(self.bash(f'cd "{root}" && {cmd} --base master'), "allow")
+        # Bash drops unquoted backslashes; PowerShell does not map /c/x.
+        msys = "/" + root[0].lower() + root[2:].replace("\\", "/")
+        self.assertEqual(self.bash(f"cd {msys} && {cmd} --base master"), "allow")
+        if "\\" in root:
+            self.assertIn("change directory", self.bash(f"cd {root} && {cmd} --base master"))
+        self.assertIn("change directory", self.hook({"hook_event_name": "PreToolUse", "tool_name": "PowerShell", "tool_input": {"command": f"cd {msys} && {cmd} --base master"}}))
+        # Without --base the default branch is GitHub's, not what origin's URL points at.
+        self.assertEqual(self.bash(cmd), "allow")
+        self.extra_env["FAKE_GH_DEFAULT"] = "release"
+        self.assertIn("against release", self.bash(cmd))
+        del self.extra_env["FAKE_GH_DEFAULT"]
+        # Session-level git steering that gh would inherit.
+        for key in ("GIT_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+            self.extra_env[key] = "1" if key == "GIT_CONFIG_COUNT" else str(self.root / ".git")
+            self.assertTrue(self.bash(f"{cmd} --base master").startswith("block:"), key)
+            del self.extra_env[key]
+        # A token in the remote URL is an ordinary origin.
+        tokened = "https://x-access-token:t0" + "@" + "github.com/owner/repo.git"
+        git(self.root, "remote", "set-url", "origin", tokened)
+        git(self.root, "config", f"url.{self.origin.as_posix()}.insteadOf", tokened)
+        self.assertEqual(self.bash(f"{cmd} --base master"), "allow")
+
     def test_literal_argument_forms_pass(self) -> None:
         self.commit_lines(5)
         path = self.body_file(GOOD_BODY)
@@ -587,7 +622,8 @@ class PrCreateTest(Gates):
     def test_an_origin_that_is_not_github_is_unmeasured(self) -> None:
         self.commit_lines(5)
         git(self.root, "remote", "set-url", "origin", self.origin.as_posix())
-        self.assertIn("could not be measured", self.create("-R owner/repo"))
+        verdict = self.create("-R owner/repo")
+        self.assertTrue("could not be measured" in verdict or "reads from GitHub" in verdict, verdict)
 
     def test_a_forged_origin_is_checked_against_github(self) -> None:
         self.commit_lines(30)
