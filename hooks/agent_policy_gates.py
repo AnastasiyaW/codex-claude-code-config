@@ -123,7 +123,10 @@ def mentions_pr_create(command: str) -> bool:
                 or GH_CALL.search(command))
 
 
-CD_PREFIX = re.compile(r"""^\s*(?:cd|Set-Location)\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)""", re.I)
+# A literal target only: ~, $, %, ` and `cd -` resolve elsewhere in the shell (review 16).
+CD_PREFIX = re.compile(r"""^\s*(?:cd|Set-Location)\s+(?!-(?:\s|$))("[^"~$%`]+"|'[^'~$%`]+'|[^\s;&|~$%`'"]+)\s*(?:&&|;)""",
+                       re.I)
+CHANGE_DIR = re.compile(r"^\s*(?:cd|chdir|sl|Set-Location|pushd|Push-Location)(?:\s|;|&|$)", re.I)
 WRITES = (r"(?:\btee\b|\bsed\s+-i|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|"
           r"Rename-Item|Remove-Item|\bcp\b|\bmv\b|\brm\b|\bunlink\b|\bdel\b|os\.remove|"
           r"write_text|write_bytes|WriteAllText|git\s+(?:checkout|restore)\b)")
@@ -488,18 +491,40 @@ def added_lines(root: Path, base: str, ignore: list[str]) -> int | None:
 
 def _arg(args: list[str], *names: str) -> str | None:
     """The flag's value as gh reads it: a repeated flag takes its last value (pflag).
-    Taking the first let `--head small --head big` measure small (review 5)."""
-    value = None
-    for i, arg in enumerate(args):
+    Taking the first let `--head small --head big` measure small (review 5). Only flag positions
+    are read: in `--title -Hsmall` the -Hsmall is the title's value, not a head (review 15)."""
+    value, i = None, 0
+    while i < len(args):
+        arg = args[i]
         if arg in names and i + 1 < len(args):
-            value = args[i + 1]
+            value, i = args[i + 1], i + 2
             continue
         for name in names:
             if name.startswith("--") and arg.startswith(name + "="):
                 value = arg.split("=", 1)[1]
             elif not name.startswith("--") and arg.startswith(name) and len(arg) > len(name):
                 value = arg[len(name):]  # -Hbranch
+        takes_value = ((arg in _PR_LONG and arg not in _PR_LONG_BOOL)
+                       or (arg in _PR_SHORT and arg not in _PR_SHORT_BOOL))
+        i += 2 if takes_value else 1
     return value
+
+
+def gh_default_base(root: Path, branch: str) -> str | None:
+    """The base `gh pr create` takes without --base: the branch's gh-merge-base, else the
+    repository's default branch as origin reports it. None = not read (the caller refuses)."""
+    def git(*argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True,
+                              timeout=30, stdin=subprocess.DEVNULL, env=count_env())
+    try:
+        merge_base = git("config", "--get", f"branch.{branch}.gh-merge-base")
+        if merge_base.returncode == 0 and merge_base.stdout.strip():
+            return merge_base.stdout.strip()
+        head = git("ls-remote", "--symref", "origin", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", head.stdout, re.M)
+    return found.group(1) if head.returncode == 0 and found else None
 
 
 def _run(argv: list[str], root: Path, deadline: float) -> str:
@@ -642,14 +667,55 @@ _BARE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 _SMART_QUOTES = re.compile("[\u2018-\u201f]")
 
 
+# bash, PowerShell and cmd all keep reading arguments after a redirection (review 13: `> o --head big`).
+# Stream numbers 1-6 only: PowerShell passes `7>o` to the program as a word (review 14). `*>` is a
+# glob in bash, so it is refused.
+# No `&>`: in PowerShell 7 the & sends gh to the background (review 16); write `>f 2>&1`.
+_REDIRECT = re.compile(r"[1-6]?(?:>>|>\||>|<)(?:&(?:[0-9]|-))?")
+# A pipeline runs its commands at the same time: `gh pr create | git switch big` races the measured
+# branch (review 14 for `&`). Only these readers may follow the pipe.
+_PIPE_READERS = frozenset({"tee", "head", "tail", "cat", "grep", "findstr", "more", "out-file",
+                           "out-null", "out-string", "tee-object", "select-object", "write-output"})
+
+
+def _literal_word(text: str, i: int) -> tuple[str, int] | None:
+    """One word starting at i, by the allowlist of literal_args; None = refuse."""
+    n, word = len(text), ""
+    while i < n and text[i] not in _WORD_END:
+        c = text[i]
+        if c in "'\"":
+            if word and not word.endswith("="):
+                return None
+            end = text.find(c, i + 1)
+            if end < 0:
+                return None
+            inner = text[i + 1:end]
+            if c == '"' and re.search(r'[$`]|\\(?:[\\"\n$`]|$)', inner):
+                return None
+            word, i = word + inner, end + 1
+            if i < n and text[i] not in _WORD_END:
+                return None  # 'x'--head is two words in PowerShell, one in bash
+        elif (c == "\\" and re.fullmatch(r"[A-Za-z]:(?:[^\\]*\\)*[^\\]*", word)
+              and i + 1 < n and re.match(r"[A-Za-z0-9._-]", text[i + 1])):
+            word, i = word + "/", i + 1  # a Windows path separator, not an escape
+        elif c in _BARE:
+            word, i = word + c, i + 1
+        else:
+            return None  # @ included: a bare @name is a PowerShell splat (review 13); quote '@me'
+    if i < n and text[i] in "<>":
+        return None  # `a7>o`: bash splits it into a word and a redirection, PowerShell may not
+    return word, i
+
+
 def literal_args(text: str) -> list[str] | None:
-    """The words up to the end of the command, or None unless bash, PowerShell and cmd would all
-    pass them to gh exactly as read here. Review 12 showed that refusing known-dangerous
-    characters loses (escapes before ;, smart quotes, Unicode spaces, 'x'--head), so this is an
-    allowlist. Outside quotes: ASCII letters, digits and . _ / : = + -, a Windows path
-    backslash followed by a word character (D:\\x), and the word @me. A quote opens only at the
+    """The words up to the end of the command, redirections skipped, or None unless bash,
+    PowerShell and cmd would all pass them to gh exactly as read here. Review 12 showed that
+    refusing known-dangerous characters loses (escapes before ;, smart quotes, Unicode spaces,
+    'x'--head), so this is an allowlist. Outside quotes: ASCII letters, digits and . _ / : = + -,
+    and a Windows path backslash followed by a word character (D:\\x). A quote opens only at the
     start of a word or right after =, and its closing quote must end the word. Inside "...": no
-    $, ` or escaping backslash. Smart quotes anywhere refuse the whole command."""
+    $, ` or escaping backslash. A redirection (`>f`, `2>&1`, `&>f`, `<f`) is skipped together
+    with its target and reading goes on. Smart quotes anywhere refuse the whole command."""
     if _SMART_QUOTES.search(text):
         return None
     words: list[str] = []
@@ -657,32 +723,37 @@ def literal_args(text: str) -> list[str] | None:
     while True:
         while i < n and text[i] in " \t":
             i += 1
+        redirect = _REDIRECT.match(text, i)
+        if redirect:
+            i = redirect.end()
+            if "&" in redirect.group().lstrip("&"):
+                if i < n and text[i] not in _WORD_END:
+                    return None  # `>&2-H`: bash writes to the file 2-H (review 14)
+                continue  # 2>&1, >&2, 3>&-: no target word
+            while i < n and text[i] in " \t":
+                i += 1
+            if re.match(r"\$null(?![^" + re.escape(_WORD_END) + "])", text[i:], re.I):
+                i += 5  # PowerShell's discard; in bash an empty target fails before gh runs
+                continue
+            target = _literal_word(text, i)
+            if target is None or not target[0]:
+                return None
+            i = target[1]
+            continue
+        if i < n and text[i] == "&" and text[i:i + 2] != "&&":
+            return None  # `gh pr create & git switch big`: runs in the background (review 14)
+        if i < n and text[i] == "|" and text[i:i + 2] != "||":
+            reader = re.match(r"\|\s*([A-Za-z-]+)", text[i:])
+            if not reader or reader.group(1).lower() not in _PIPE_READERS:
+                return None
+            # The reader's own words obey the same rules, so `| cat & git switch big` is refused (review 15).
+            return words if literal_args(text[i + reader.end():]) is not None else None
         if i >= n or text[i] in _WORD_END or text[i] == "#":
             return words
-        word = ""
-        while i < n and text[i] not in _WORD_END:
-            c = text[i]
-            if c in "'\"":
-                if word and not word.endswith("="):
-                    return None
-                end = text.find(c, i + 1)
-                if end < 0:
-                    return None
-                inner = text[i + 1:end]
-                if c == '"' and re.search(r'[$`]|\\(?:[\\"\n$`]|$)', inner):
-                    return None
-                word, i = word + inner, end + 1
-                if i < n and text[i] not in _WORD_END:
-                    return None  # 'x'--head is two words in PowerShell, one in bash
-            elif (c == "\\" and re.fullmatch(r"[A-Za-z]:(?:[^\\]*\\)*[^\\]*", word)
-                  and i + 1 < n and re.match(r"[A-Za-z0-9._-]", text[i + 1])):
-                word, i = word + "/", i + 1  # a Windows path separator, not an escape
-            elif c == "@" and not word and text[i:i + 3] == "@me" and (i + 3 >= n or text[i + 3] in _WORD_END):
-                word, i = "@me", i + 3  # gh's own name for the current user; any other @ may splat
-            elif c in _BARE:
-                word, i = word + c, i + 1
-            else:
-                return None
+        parsed = _literal_word(text, i)
+        if parsed is None:
+            return None
+        word, i = parsed
         words.append(word)
 
 
@@ -792,7 +863,8 @@ def pr_gate(command: str, root: Path, policy: dict) -> None:
         log("BLOCK", HOOK, "pr-create", "args not literal", command[:200])
         block("Write `gh pr create`'s flags as plain literal words: each a flag gh pr create knows, "
               "short flags alone (`-d -H x`, not `-dHx`), values plain or in quotes without $, ` or \\, "
-              "nothing the shell expands ($(), {a,b}, globs, escapes).")
+              "nothing the shell expands ($(), {a,b}, globs, escapes), `'@me'` quoted, no `&`, "
+              "a pipe only into tee/head/tail/grep/Tee-Object, redirections as `>f` or `2>&1`.")
     problems = []
     base = _arg(args, "--base", "-B") or policy.get("base_branch", "master")
     cap = int(policy.get("pr_max_added_lines", 2000))
@@ -804,6 +876,10 @@ def pr_gate(command: str, root: Path, policy: dict) -> None:
         # The size is measured on the checked-out HEAD: a PR of another branch went unmeasured.
         problems.append(f"--head {head} is not the checked-out branch {current or '(detached)'}: "
                         "open the PR from that branch")
+    elif _arg(args, "--base", "-B") is None and (gh_base := gh_default_base(root, current)) != base:
+        # Without --base gh takes branch.<b>.gh-merge-base, then the default branch (review 16).
+        problems.append(f"gh would open it against {gh_base or 'a base it reads from GitHub'}, the size "
+                        f"is measured against {base}: pass --base {base}")
     elif size is None:
         problems.append(f"its size could not be measured against origin/{base}: push the branch "
                         "(GitHub must hold the checked-out HEAD), fetch the base, "
@@ -1135,6 +1211,12 @@ def on_tool(event: dict) -> None:
     if prefix:
         target = windows_path(prefix.group(1))
         cwd = target if target.is_absolute() else cwd / target
+    if mentions_pr_create(command) and (
+            (prefix and not cwd.is_dir()) or (not prefix and CHANGE_DIR.match(command))):
+        # `cd ~/repo`, `cd $HOME/repo`, `cd -`: the shell goes elsewhere than the literal path,
+        # so the PR would be measured in another repository or not at all (review 16).
+        block("Before `gh pr create`, change directory with `cd <absolute or plain relative path> &&`: "
+              "no ~, $, %, ` or `cd -`.")
     commit_gate(command, cwd)  # resolves its own target repo (`git -C other commit`)
     root = repo_root(cwd)
     if mentions_pr_create(command):

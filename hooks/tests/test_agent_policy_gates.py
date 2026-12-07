@@ -379,11 +379,72 @@ class PrCreateTest(Gates):
             verdict = self.bash(f'gh pr create --title t --body-file "{path}" {extra}')
             self.assertIn("plain literal words", verdict, repr(extra))
 
+    def test_review_13_words_after_a_redirection_are_read(self) -> None:
+        # bash, PowerShell and cmd pass `--head big` to gh after `> out.txt`; v13 stopped reading at >.
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        for extra in ("> out.txt --head big", ">out.txt --head big", ">> o --head big", "<f --head big",
+                      "&>o --base x", "2> e.txt --head big", "2>&1 --head big", ">o -R e/r",
+                      "> --head big", ">", "*>o --head big", "> $(x) --head big", "<(x) --head big"):
+            verdict = self.bash(f'gh pr create --title t --body-file "{path}" {extra}')
+            self.assertTrue(verdict.startswith("block:"), repr(extra))
+        # Bare @me is a PowerShell splat of $me.
+        verdict = self.bash(f'gh pr create --title t --body-file "{path}" --assignee @me')
+        self.assertIn("plain literal words", verdict)
+
+    def test_review_14_glued_redirections_and_concurrent_commands_are_refused(self) -> None:
+        # `>&2-H` is a redirection into the file 2-H in bash; v14 read -H as gh's flag.
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.root, check=True,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        for extra in (f"--head big >&2-H >&2{branch}", ">&-x -d", "2>&1x", "--head 7>o -d", "-d 12>o",
+                      "--title a7>o", "*>o", "*>&1", "-d & git switch big", "-d | git switch big",
+                      "-d |git switch big", ">o>p -d"):
+            verdict = self.bash(f'gh pr create --title t --body-file "{path}" {extra}')
+            self.assertTrue(verdict.startswith("block:"), repr(extra))
+
+    def test_review_15_flag_values_and_backgrounded_pipes_are_refused(self) -> None:
+        # gh takes the word after --title as its value; v15 read -H<branch> inside it as the head.
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.root, check=True,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        for extra in (f"--head big --title -H{branch}", f"--head big --title --head={branch}",
+                      "--base release --title -Bmaster", "-d | cat & git switch big",
+                      "-d 2>&1 | tee log.txt & git checkout big", "-d | tee o | cat & git switch big"):
+            verdict = self.bash(f'gh pr create --title t --body-file "{path}" {extra}')
+            self.assertTrue(verdict.startswith("block:"), repr(extra))
+        self.assertEqual(self.bash(f'gh pr create --title t --body-file "{path}" -d | tee o | cat'), "allow")
+
+    def test_review_16_background_cd_and_default_base(self) -> None:
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        # `&>` sends gh to the background in PowerShell 7.
+        for extra in ("&>o.txt; git switch big", "&>>o.txt"):
+            verdict = self.bash(f'gh pr create --title t --body-file "{path}" {extra}')
+            self.assertTrue(verdict.startswith("block:"), repr(extra))
+        # The shell resolves ~, $HOME and `cd -` elsewhere than the literal path.
+        for lead in ("cd ~/repo && ", "cd $HOME/repo && ", "cd - && ", "pushd . && ", "cd '~' && "):
+            verdict = self.bash(f'{lead}gh pr create --title t --body-file "{path}"')
+            self.assertIn("change directory", verdict, lead)
+        # A folder literally named ~ exists, but an unquoted ~ still goes home in the shell.
+        (self.root / "~").mkdir()
+        self.assertIn("change directory", self.bash(f'cd ~ && gh pr create --title t --body-file "{path}"'))
+        # Without --base gh takes branch.<b>.gh-merge-base before the policy's base.
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.root, check=True,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        git(self.root, "config", f"branch.{branch}.gh-merge-base", "release")
+        self.assertIn("gh would open it against release", self.bash(f'gh pr create --title t --body-file "{path}"'))
+        self.assertEqual(self.bash(f'gh pr create --title t --body-file "{path}" --base master'), "allow")
+
     def test_literal_argument_forms_pass(self) -> None:
         self.commit_lines(5)
         path = self.body_file(GOOD_BODY)
-        for extra in ("-d", "--draft --assignee @me", "--label=bug -l docs", "--title 'a (b) $c'",
+        for extra in ("-d", "--draft --assignee '@me'", "--label=bug -l docs", "--title 'a (b) $c'",
                       '--title "fix: pr gate"', "-B master", "--base=master", '--title="x y"',
+                      "2>&1", "> out.txt", "2>&1 --label bug", ">o.txt 2>&1 -d", ">$null", "2>$null -d",
+                      ">|o", "| tee o", "2>&1 | Tee-Object o", "-d && git status", "3>&1",
                       "--title '\u041f\u0440\u0430\u0432\u043a\u0430 (\u0444\u0438\u043a\u0441)'"):
             self.assertEqual(self.bash(f'gh pr create --title t --body-file "{path}" {extra}'), "allow", extra)
 
