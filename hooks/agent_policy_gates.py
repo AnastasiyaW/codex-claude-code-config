@@ -58,7 +58,10 @@ GH_COMMANDS = {"pr", "issue", "repo", "run", "workflow", "api", "auth", "release
                "copilot", "ssh-key", "gpg-key", "status", "project", "ruleset", "attestation", "config",
                "completion", "help", "org", "version", "--version", "--help", "-h"}
 # `repos/<o>/<r>/pulls` not followed by `/<more>`: the collection, where POST opens a PR.
-PULLS_COLLECTION = re.compile(r"repos/[^/\s\"']+/[^/\s\"']+/pulls/?(?![\w/-])", re.I)
+# The owner/repo part may be a variable or `$(...)` with spaces (review 21): anything on the line.
+PULLS_COLLECTION = re.compile(r"repos/[^\n]*?/pulls/?(?![\w/-])", re.I)
+# Re-opening a closed PR brings back commits nobody measured (review 21).
+REOPEN = re.compile(r"pulls/[^\s/\"']+[^\n]*\bstate\b[\"']?\s*[=:]\s*[\"']?open\b", re.I)
 # What the shell would run once quotes, escapes and `$(command -v gh)` are resolved: any
 # `pr create` call reached only this way is refused, since its arguments cannot be read (review 7).
 _SHELL_NOISE = re.compile(r"[\"'\\`]")
@@ -85,12 +88,16 @@ def gh_shape_problem(command: str) -> str | None:
                 else:
                     return (f"`gh pr {rest[0]}` before the subcommand: write `-R owner/repo` apart, "
                             "or put flags after the subcommand")
+            if rest and rest[0] == "reopen":
+                return "`gh pr reopen` brings back a PR without the size check: open a new PR with `gh pr create`"
             if not rest or not re.fullmatch(r"[a-z][a-z-]*", rest[0]):
                 return f"`gh pr {rest[0] if rest else ''}`: write the subcommand as a plain word"
     if re.search(r"createpullrequest", command, re.I):
         return "the GraphQL createPullRequest mutation skips the size check: use `gh pr create`"
     if re.search(r"graphql", command, re.I) and re.search(r"--input|@|-infile|-body\b|\$|`", command, re.I):
         return "`gh api graphql` from a file cannot be read here: use `gh pr create`"
+    if REOPEN.search(command):
+        return "re-opening a PR through the API skips the size check: open a new PR with `gh pr create`"
     if PULLS_COLLECTION.search(command) and not _gh_api_read_only(command):
         return ("a command on the pulls endpoint (`repos/o/r/pulls`) can open a PR without the size "
                 "check: use `gh pr create`, or `gh pr list` to read")
@@ -764,7 +771,7 @@ def _literal_word(text: str, i: int) -> tuple[str, int] | None:
             inner = text[i + 1:end]
             if c == '"' and re.search(r'[$`]|\\(?:[\\"\n$`]|$)', inner):
                 return None
-            if c == "'" and '"' in inner:
+            if c == "'" and ('"' in inner or inner.endswith("\\")):
                 return None  # PowerShell 5.1 passes 'x\" --head big' as several words (review 20)
             word, i = word + inner, end + 1
             if i < n and text[i] not in _WORD_END:
@@ -1293,7 +1300,8 @@ def on_tool(event: dict) -> None:
         raw = prefix.group(1)
         shell_mismatch = (not prefix.group(0).rstrip().endswith("&&")
                           or (tool == "Bash" and raw[:1] not in "'\"" and "\\" in raw)
-                          or (tool == "PowerShell" and re.match(r"^['\"]?/[a-zA-Z]/", raw) is not None))
+                          or (tool == "PowerShell" and (re.match(r"^['\"]?/[a-zA-Z]/", raw) is not None
+                                                        or re.search(r"[\[\]]", raw) is not None)))
         target = windows_path(prefix.group(1))
         # bash looks a bare relative name up in CDPATH first (review 18): only absolute or `.`-led.
         bare_name = not target.is_absolute() and not prefix.group(1).strip("'" + '"').startswith(".")

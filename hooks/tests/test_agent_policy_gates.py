@@ -565,6 +565,29 @@ class PrCreateTest(Gates):
         git(self.root, "config", f"url.{self.origin.as_posix()}.pushInsteadOf", GITHUB)
         self.assertEqual(self.bash(f"gh pr create {tail} --base master"), "allow")
 
+    def test_review_21_trailing_backslash_variable_pulls_reopen_and_wildcard_cd(self) -> None:
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        tail = f'--title t --body-file "{path}"'
+        # PowerShell 5.1 turns 'a b\\' into "a b\\" and the next words join the title.
+        self.assertIn("plain literal words",
+                      self.bash(f"gh pr create {tail} -t 'a b\\' --head feature --base master"))
+        # A POST to the pulls collection with the repo in a variable or $().
+        for cmd in ("REPO=owner/repo; gh api -X POST repos/$REPO/pulls -f head=feature -f base=master",
+                    'gh api -X POST "repos/$(gh repo view --json nameWithOwner -q .nameWithOwner)/pulls" -f head=big',
+                    "curl -X POST https://api.github.com/repos/$GITHUB_REPOSITORY/pulls -d x"):
+            self.assertIn("pulls endpoint", self.bash(cmd), cmd)
+        self.assertEqual(self.bash("gh api repos/owner/repo/pulls/5/comments"), "allow")
+        # Re-opening a closed PR.
+        self.assertIn("reopen", self.bash("gh pr reopen 12"))
+        self.assertIn("re-opening", self.bash("gh api -X PATCH repos/o/r/pulls/12 -f state=open"))
+        self.assertEqual(self.bash("gh api -X PATCH repos/o/r/pulls/12 -f state=closed"), "allow")
+        # Set-Location reads [ ] as a wildcard.
+        (self.root / "sub[1]").mkdir()
+        verdict = self.hook({"hook_event_name": "PreToolUse", "tool_name": "PowerShell",
+                             "tool_input": {"command": f"cd '{self.root}/sub[1]' && gh pr create {tail}"}})
+        self.assertIn("change directory", verdict)
+
     def test_literal_argument_forms_pass(self) -> None:
         self.commit_lines(5)
         path = self.body_file(GOOD_BODY)
