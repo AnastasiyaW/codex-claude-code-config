@@ -480,6 +480,10 @@ def _targets_origin(root: Path, args: list[str]) -> bool:
     if remotes.returncode or not slug or any(line.split()[-1:] != ["base"] or not line.startswith("remote.origin.")
                                              for line in resolved.stdout.splitlines()):
         return False
+    # gh resolves OWNER/REPO and every API call against GH_HOST: another host is another server
+    # even when the slug matches (review 18).
+    if os.environ.get("GH_HOST", "github.com").strip().lower() != "github.com":
+        return False
     if repo:
         return _repo_is(repo, slug)
     return remotes.stdout.split() == ["origin"]
@@ -552,6 +556,11 @@ def gh_default_head_is(root: Path, branch: str) -> bool:
             if value.returncode == 0 and value.stdout.strip() != "origin":
                 return False
         if git("config", "--get-all", "remote.origin.push").stdout.strip():
+            return False
+        # A branch whose remote is a URL or a remote without tracking refs makes @{push} fail;
+        # gh then opens from that remote, another repo than measured (review 18).
+        remote = git("config", "--get", f"branch.{branch}.remote")
+        if remote.returncode == 0 and remote.stdout.strip() != "origin":
             return False
         target = git("rev-parse", "--symbolic-full-name", f"{branch}@{{push}}")
         if target.returncode == 0:
@@ -902,7 +911,7 @@ def pr_gate(command: str, root: Path, policy: dict) -> None:
         log("BLOCK", HOOK, "pr-create", "args not literal", command[:200])
         block("Write `gh pr create`'s flags as plain literal words: each a flag gh pr create knows, "
               "short flags alone (`-d -H x`, not `-dHx`), values plain or in quotes without $, ` or \\, "
-              "nothing the shell expands ($(), {a,b}, globs, escapes), `'@me'` quoted, no `&`, "
+              "nothing the shell expands ($(), {a,b}, globs, escapes), `'@me'` and values with commas quoted, no `&`, "
               "a pipe only into tee/head/tail/grep/Tee-Object, redirections as `>f` or `2>&1`.")
     problems = []
     base = _arg(args, "--base", "-B") or policy.get("base_branch", "master")
@@ -1250,15 +1259,18 @@ def on_tool(event: dict) -> None:
     command = bash_command(event.get("tool_input", {}))
     cwd = Path(event.get("cwd") or ".")
     prefix = CD_PREFIX.match(command)
+    bare_name = False
     if prefix:
         target = windows_path(prefix.group(1))
+        # bash looks a bare relative name up in CDPATH first (review 18): only absolute or `.`-led.
+        bare_name = not target.is_absolute() and not prefix.group(1).strip("'" + '"').startswith(".")
         cwd = target if target.is_absolute() else cwd / target
     if mentions_pr_create(command) and (
-            (prefix and not cwd.is_dir()) or (not prefix and CHANGE_DIR.match(command))):
+            (prefix and (bare_name or not cwd.is_dir())) or (not prefix and CHANGE_DIR.match(command))):
         # `cd ~/repo`, `cd $HOME/repo`, `cd -`: the shell goes elsewhere than the literal path,
         # so the PR would be measured in another repository or not at all (review 16).
-        block("Before `gh pr create`, change directory with `cd <absolute or plain relative path> &&`: "
-              "no ~, $, %, ` or `cd -`.")
+        block("Before `gh pr create`, change directory with `cd <absolute path or ./relative path> &&`: "
+              "no ~, $, %, `, `cd -` or a bare name (bash looks it up in CDPATH).")
     commit_gate(command, cwd)  # resolves its own target repo (`git -C other commit`)
     root = repo_root(cwd)
     if mentions_pr_create(command):

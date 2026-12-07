@@ -468,6 +468,33 @@ class PrCreateTest(Gates):
         git(self.root, "config", "url.https://github.com/other/repo.insteadOf", url)
         self.assertTrue(self.bash(cmd).startswith("block:"))
 
+    def test_review_18_branch_remote_gh_host_and_cdpath(self) -> None:
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        cmd = f'gh pr create --title t --body-file "{path}" --base master'
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.root, check=True,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        # `git push -u <url> b` stores the URL as the branch remote; @{push} fails and gh opens from it.
+        git(self.root, "config", f"branch.{branch}.remote", "https://github.com/other/repo.git")
+        git(self.root, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
+        self.assertIn("push target", self.bash(cmd))
+        git(self.root, "config", f"branch.{branch}.remote", "fork")
+        self.assertIn("push target", self.bash(cmd))
+        git(self.root, "config", "--unset", f"branch.{branch}.remote")
+        git(self.root, "config", "--unset", f"branch.{branch}.merge")
+        self.assertEqual(self.bash(cmd), "allow")
+        # GH_HOST sends OWNER/REPO to another server.
+        self.extra_env["GH_HOST"] = "ghe.example.com"
+        self.assertIn("could not be measured", self.bash(cmd))
+        self.assertIn("could not be measured", self.bash(f"{cmd} -R owner/repo"))
+        self.extra_env["GH_HOST"] = "github.com"
+        self.assertEqual(self.bash(cmd), "allow")
+        del self.extra_env["GH_HOST"]
+        # bash resolves a bare `cd name` through CDPATH first.
+        (self.root / "sub").mkdir()
+        self.assertIn("CDPATH", self.bash(f"cd sub && {cmd}"))
+        self.assertNotIn("CDPATH", self.bash(f"cd ./sub && {cmd}"))
+
     def test_literal_argument_forms_pass(self) -> None:
         self.commit_lines(5)
         path = self.body_file(GOOD_BODY)
@@ -564,7 +591,7 @@ class PrCreateTest(Gates):
         (self.root / "sub" / ".git").mkdir(parents=True)
         path = self.body_file(GOOD_BODY)
         self.assertIn("adds 30 lines, the cap is 20",
-                      self.bash(f'cd sub && gh pr create --title t --body-file "{path}"'))
+                      self.bash(f'cd ./sub && gh pr create --title t --body-file "{path}"'))
 
     def test_gh_repo_elsewhere_is_unmeasured(self) -> None:
         self.commit_lines(5)
