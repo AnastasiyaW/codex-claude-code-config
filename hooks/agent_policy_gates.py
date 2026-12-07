@@ -77,8 +77,14 @@ def gh_shape_problem(command: str) -> str | None:
             return f"`gh {words[0]}` is not a plain gh command (aliases and expansions hide what runs)"
         if words[0] == "pr":
             rest = words[1:]
-            while rest and rest[0].startswith("-"):  # pr's own flags: -R x, --repo=x
-                rest = rest[1:] if "=" in rest[0] or rest[0] not in {"-R", "--repo"} else rest[2:]
+            while rest and rest[0].startswith("-"):  # pr's own flags: -R x, --repo x, --repo=x
+                if rest[0] in {"-R", "--repo"}:
+                    rest = rest[2:]
+                elif rest[0].startswith("--repo="):
+                    rest = rest[1:]
+                else:
+                    return (f"`gh pr {rest[0]}` before the subcommand: write `-R owner/repo` apart, "
+                            "or put flags after the subcommand")
             if not rest or not re.fullmatch(r"[a-z][a-z-]*", rest[0]):
                 return f"`gh pr {rest[0] if rest else ''}`: write the subcommand as a plain word"
     if re.search(r"createpullrequest", command, re.I):
@@ -432,15 +438,20 @@ def origin_slug(root: Path) -> str:
     if not found:
         return ""
     # gh reads remotes through `git remote -v`, which applies url.insteadOf: a rewrite to
-    # another GitHub repo would send the PR there (review 17). A rewrite to a non-GitHub URL
-    # (a local mirror) leaves gh no GitHub remote at all, so it opens nothing.
+    # another GitHub repo would send the PR there (review 17).
     used = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True,
                           text=True, timeout=30, stdin=subprocess.DEVNULL, env=count_env())
     if used.returncode:
         return ""
-    rewritten = GITHUB_URL.match(used.stdout.strip())
-    if rewritten and rewritten.group(1).lower() != found.group(1).lower():
+    pushed = subprocess.run(["git", "-C", str(root), "remote", "get-url", "--push", "--all", "origin"],
+                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, env=count_env())
+    if pushed.returncode:
         return ""
+    # gh also takes origin's push URL (pushurl, pushInsteadOf) when the fetch URL is not GitHub.
+    for url in [used.stdout.strip(), *pushed.stdout.split()]:
+        rewritten = GITHUB_URL.match(url)
+        if rewritten and rewritten.group(1).lower() != found.group(1).lower():
+            return ""
     return found.group(1).lower()
 
 
@@ -753,6 +764,8 @@ def _literal_word(text: str, i: int) -> tuple[str, int] | None:
             inner = text[i + 1:end]
             if c == '"' and re.search(r'[$`]|\\(?:[\\"\n$`]|$)', inner):
                 return None
+            if c == "'" and '"' in inner:
+                return None  # PowerShell 5.1 passes 'x\" --head big' as several words (review 20)
             word, i = word + inner, end + 1
             if i < n and text[i] not in _WORD_END:
                 return None  # 'x'--head is two words in PowerShell, one in bash
@@ -831,7 +844,7 @@ def pr_create_args(text: str) -> list[str] | None:
         arg = args[i]
         if arg.startswith("--"):
             key = arg.split("=", 1)[0]
-            if key not in _PR_LONG:
+            if key not in _PR_LONG or arg.endswith("="):
                 return None
             step = 1 if "=" in arg or key in _PR_LONG_BOOL else 2
         elif arg in _PR_SHORT:

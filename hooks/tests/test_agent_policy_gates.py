@@ -542,6 +542,29 @@ class PrCreateTest(Gates):
         git(self.root, "config", f"url.{self.origin.as_posix()}.insteadOf", tokened)
         self.assertEqual(self.bash(f"{cmd} --base master"), "allow")
 
+    def test_review_20_glued_pr_flags_empty_values_push_url_and_ps51_quotes(self) -> None:
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        tail = f'--title t --body-file "{path}" --head feature'
+        # A glued value before the subcommand: gh takes repo/head from it.
+        for gh in ("gh pr -Rother/repo create", "gh pr -Hfeat/big create", "gh pr --head=big create"):
+            self.assertTrue(self.bash(f"{gh} {tail} --base master").startswith("block:"), gh)
+        # An empty --base= lets gh pick its own default base.
+        self.extra_env["FAKE_GH_DEFAULT"] = "release"
+        for empty in ("--base=", "--base=''", '--base=""'):
+            self.assertTrue(self.bash(f"gh pr create {tail} {empty}").startswith("block:"), empty)
+        del self.extra_env["FAKE_GH_DEFAULT"]
+        # Windows PowerShell 5.1 splits a single-quoted value that holds a double quote.
+        self.assertIn("plain literal words",
+                      self.bash(f"""gh pr create {tail} --base master -t 'x\\" --head big --title \\"y'"""))
+        self.assertEqual(self.bash(f"gh pr create {tail} --base master -t 'it is fine'"), "allow")
+        # A push URL to another GitHub repo while fetch goes to a local mirror.
+        git(self.root, "config", "remote.origin.pushurl", "https://github.com/other/repo.git")
+        self.assertIn("could not be measured", self.bash(f"gh pr create {tail} --base master"))
+        git(self.root, "config", "remote.origin.pushurl", GITHUB)
+        git(self.root, "config", f"url.{self.origin.as_posix()}.pushInsteadOf", GITHUB)
+        self.assertEqual(self.bash(f"gh pr create {tail} --base master"), "allow")
+
     def test_literal_argument_forms_pass(self) -> None:
         self.commit_lines(5)
         path = self.body_file(GOOD_BODY)
