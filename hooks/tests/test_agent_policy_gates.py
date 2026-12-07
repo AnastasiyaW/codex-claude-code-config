@@ -438,6 +438,36 @@ class PrCreateTest(Gates):
         self.assertIn("gh would open it against release", self.bash(f'gh pr create --title t --body-file "{path}"'))
         self.assertEqual(self.bash(f'gh pr create --title t --body-file "{path}" --base master'), "allow")
 
+    def test_review_17_push_target_empty_words_host_and_insteadof(self) -> None:
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        cmd = f'gh pr create --title t --body-file "{path}" --base master'
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.root, check=True,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        # Windows PowerShell 5.1 drops '' and "": `-t '' -t --head=big` reaches gh as -t --head=big.
+        for extra in ("-t '' -t --head=big", '-t "" -t --head=big'):
+            self.assertIn("plain literal words", self.bash(f"{cmd} {extra}"), extra)
+        # A host prefix is another server.
+        self.assertTrue(self.bash(f"{cmd} -R ghe.example.com/owner/repo").startswith("block:"))
+        # Without --head gh opens from <branch>@{push}: here the upstream name `big`.
+        git(self.root, "config", f"branch.{branch}.merge", "refs/heads/big")
+        git(self.root, "config", f"branch.{branch}.remote", "origin")
+        git(self.root, "config", "push.default", "upstream")
+        self.assertIn("push target", self.bash(cmd))
+        self.assertEqual(self.bash(f"{cmd} --head {branch}"), "allow")
+        git(self.root, "config", "--unset", "push.default")
+        git(self.root, "config", "--unset", f"branch.{branch}.merge")
+        git(self.root, "config", f"branch.{branch}.pushRemote", "fork")
+        self.assertIn("push target", self.bash(cmd))
+        git(self.root, "config", "--unset", f"branch.{branch}.pushRemote")
+        self.assertEqual(self.bash(cmd), "allow")
+        # url.insteadOf rewrites origin to another GitHub repo for gh.
+        url = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=self.root, check=True,
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        git(self.root, "config", "--unset", f"url.{self.origin.as_posix()}.insteadOf")
+        git(self.root, "config", "url.https://github.com/other/repo.insteadOf", url)
+        self.assertTrue(self.bash(cmd).startswith("block:"))
+
     def test_literal_argument_forms_pass(self) -> None:
         self.commit_lines(5)
         path = self.body_file(GOOD_BODY)

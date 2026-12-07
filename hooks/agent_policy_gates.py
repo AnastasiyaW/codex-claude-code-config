@@ -426,7 +426,19 @@ def origin_slug(root: Path) -> str:
     out = subprocess.run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], capture_output=True,
                          text=True, timeout=30, stdin=subprocess.DEVNULL, env=count_env())
     found = GITHUB_URL.match(out.stdout.strip()) if not out.returncode else None
-    return found.group(1).lower() if found else ""
+    if not found:
+        return ""
+    # gh reads remotes through `git remote -v`, which applies url.insteadOf: a rewrite to
+    # another GitHub repo would send the PR there (review 17). A rewrite to a non-GitHub URL
+    # (a local mirror) leaves gh no GitHub remote at all, so it opens nothing.
+    used = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"], capture_output=True,
+                          text=True, timeout=30, stdin=subprocess.DEVNULL, env=count_env())
+    if used.returncode:
+        return ""
+    rewritten = GITHUB_URL.match(used.stdout.strip())
+    if rewritten and rewritten.group(1).lower() != found.group(1).lower():
+        return ""
+    return found.group(1).lower()
 
 
 def github_ref(root: Path, slug: str, branch: str, deadline: float) -> str:
@@ -469,7 +481,7 @@ def _targets_origin(root: Path, args: list[str]) -> bool:
                                              for line in resolved.stdout.splitlines()):
         return False
     if repo:
-        return _slug("/" + repo) == slug
+        return _repo_is(repo, slug)
     return remotes.stdout.split() == ["origin"]
 
 
@@ -527,6 +539,29 @@ def gh_default_base(root: Path, branch: str) -> str | None:
     return found.group(1) if head.returncode == 0 and found else None
 
 
+def gh_default_head_is(root: Path, branch: str) -> bool:
+    """Without --head gh opens the PR from `<branch>@{push}` (push.default=upstream, pushRemote,
+    remote.pushDefault, push refspecs), not always from the checked-out name (review 17,
+    gh pr/shared/find_refs_resolution.go). True only when that is origin/<branch>."""
+    def git(*argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True,
+                              timeout=30, stdin=subprocess.DEVNULL, env=count_env())
+    try:
+        for key in (f"branch.{branch}.pushRemote", "remote.pushDefault"):
+            value = git("config", "--get", key)
+            if value.returncode == 0 and value.stdout.strip() != "origin":
+                return False
+        if git("config", "--get-all", "remote.origin.push").stdout.strip():
+            return False
+        target = git("rev-parse", "--symbolic-full-name", f"{branch}@{{push}}")
+        if target.returncode == 0:
+            return target.stdout.strip() == f"refs/remotes/origin/{branch}"
+        merge = git("config", "--get", f"branch.{branch}.merge").stdout.strip()
+        return merge in ("", f"refs/heads/{branch}")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _run(argv: list[str], root: Path, deadline: float) -> str:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -543,9 +578,11 @@ def _run(argv: list[str], root: Path, deadline: float) -> str:
     return out.stdout
 
 
-def _slug(url: str) -> str:
-    found = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", url.strip())
-    return found.group(1).lower() if found else ""
+def _repo_is(repo: str, slug: str) -> bool:
+    """`-R`/GH_REPO names origin: OWNER/REPO, or with github.com. Another host prefix
+    (`ghe.example.com/owner/repo`) is another server even when owner/repo match (review 17)."""
+    found = re.fullmatch(r"(?:(?:https://)?github\.com/)?([^/\s:]+/[^/\s:]+?)(?:\.git)?/?", repo.strip(), re.I)
+    return bool(found) and found.group(1).lower() == slug
 
 
 def _present(root: Path, oid: str, deadline: float) -> bool:
@@ -603,7 +640,7 @@ def _glue(root: Path, base: str, args: list[str], cap: int, ignore: list[str]) -
     if not slug or github_ref(root, slug, branch, deadline) != local:
         return None  # what is measured must be what the PR will show, read from GitHub
     repo = _arg(args, "--repo", "-R") or os.environ.get("GH_REPO")
-    if not slug or (repo and _slug("/" + repo) != slug):
+    if not slug or (repo and not _repo_is(repo, slug)):
         return None
     # Without -R, gh may pick another remote (upstream, `gh repo set-default`): credit read
     # from origin's PRs would then vouch for a PR in another repo (review 5).
@@ -702,6 +739,8 @@ def _literal_word(text: str, i: int) -> tuple[str, int] | None:
             word, i = word + c, i + 1
         else:
             return None  # @ included: a bare @name is a PowerShell splat (review 13); quote '@me'
+    if not word:
+        return None  # Windows PowerShell 5.1 drops '' and "": `-t '' -t --head=big` (review 17)
     if i < n and text[i] in "<>":
         return None  # `a7>o`: bash splits it into a word and a redirection, PowerShell may not
     return word, i
@@ -876,6 +915,9 @@ def pr_gate(command: str, root: Path, policy: dict) -> None:
         # The size is measured on the checked-out HEAD: a PR of another branch went unmeasured.
         problems.append(f"--head {head} is not the checked-out branch {current or '(detached)'}: "
                         "open the PR from that branch")
+    elif head is None and not gh_default_head_is(root, current):
+        problems.append(f"without --head gh would open it from the branch's push target, not {current}: "
+                        f"pass --head {current} or push {current} to origin under its own name")
     elif _arg(args, "--base", "-B") is None and (gh_base := gh_default_base(root, current)) != base:
         # Without --base gh takes branch.<b>.gh-merge-base, then the default branch (review 16).
         problems.append(f"gh would open it against {gh_base or 'a base it reads from GitHub'}, the size "
