@@ -480,6 +480,18 @@ class PrCreateTest(Gates):
         self.assertIn("push target", self.bash(cmd))
         git(self.root, "config", f"branch.{branch}.remote", "fork")
         self.assertIn("push target", self.bash(cmd))
+        # origin with another upstream name: @{push} fails under push.default=simple, gh uses the local name.
+        git(self.root, "config", f"branch.{branch}.remote", "origin")
+        git(self.root, "config", f"branch.{branch}.merge", "refs/heads/master")
+        self.assertEqual(self.bash(cmd), "allow")
+        git(self.root, "config", "push.default", "tracking")
+        self.assertIn("push target", self.bash(cmd))
+        # Without a fetch refspec @{push} fails; gh's fallback then takes the merge ref under tracking.
+        git(self.root, "config", "--unset-all", "remote.origin.fetch")
+        self.assertIn("push target", self.bash(cmd))
+        git(self.root, "config", "--unset", "push.default")
+        self.assertNotIn("push target", self.bash(cmd))
+        git(self.root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
         git(self.root, "config", "--unset", f"branch.{branch}.remote")
         git(self.root, "config", "--unset", f"branch.{branch}.merge")
         self.assertEqual(self.bash(cmd), "allow")

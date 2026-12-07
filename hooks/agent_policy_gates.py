@@ -565,6 +565,9 @@ def gh_default_head_is(root: Path, branch: str) -> bool:
         target = git("rev-parse", "--symbolic-full-name", f"{branch}@{{push}}")
         if target.returncode == 0:
             return target.stdout.strip() == f"refs/remotes/origin/{branch}"
+        # gh falls back to the local name; only push.default upstream/tracking takes the merge ref.
+        if git("config", "--get", "push.default").stdout.strip().lower() not in ("upstream", "tracking"):
+            return True
         merge = git("config", "--get", f"branch.{branch}.merge").stdout.strip()
         return merge in ("", f"refs/heads/{branch}")
     except (OSError, subprocess.SubprocessError):
