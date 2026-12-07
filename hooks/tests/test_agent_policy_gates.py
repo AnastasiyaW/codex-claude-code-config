@@ -25,6 +25,16 @@ FAKE_GH = """import json, os, subprocess, sys
 args = sys.argv[1:]
 if args[:2] == ["pr", "list"]:
     print(os.environ.get("FAKE_GH_LIST", "[]"))
+elif args[:1] == ["api"] and "/contents/" in args[1] and os.environ.get("FAKE_GH_CONTENTS_ERROR"):
+    sys.stderr.write(os.environ["FAKE_GH_CONTENTS_ERROR"])
+    sys.exit(1)
+elif args[:1] == ["api"] and "/contents/" in args[1]:
+    slug = args[1].split("repos/", 1)[1].split("/contents/", 1)[0]
+    if slug in os.environ.get("FAKE_GH_POLICY_REPOS", "owner/repo").split(","):
+        print("abc")
+    else:
+        sys.stderr.write("gh: Not Found (HTTP 404)\\n")
+        sys.exit(1)
 elif args[:1] == ["api"] and "/git/ref/heads/" not in args[1]:
     out = subprocess.run(["git", "--git-dir", os.environ["FAKE_GH_BARE"], "symbolic-ref", "--short", "HEAD"],
                          capture_output=True, text=True)
@@ -587,6 +597,52 @@ class PrCreateTest(Gates):
         verdict = self.hook({"hook_event_name": "PreToolUse", "tool_name": "PowerShell",
                              "tool_input": {"command": f"cd '{self.root}/sub[1]' && gh pr create {tail}"}})
         self.assertIn("change directory", verdict)
+
+    def test_review_22_target_repo_policy_url_forms_and_origin_policy(self) -> None:
+        self.commit_lines(5)
+        path = self.body_file(GOOD_BODY)
+        outside = self.root.parent / "plain"
+        outside.mkdir()
+
+        def from_outside(command: str) -> str:
+            return self.hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(outside),
+                              "tool_input": {"command": command}})
+        # From a folder with no policy, a PR into a repo that has one.
+        for cmd in (f'gh pr create -R owner/repo --head big --base master --title t --body-file "{path}"',
+                    "gh api -X POST repos/owner/repo/pulls -f head=big -f base=master",
+                    "gh pr reopen 12 -R owner/repo",
+                    "REPO=owner/repo; gh api -X POST repos/$REPO/pulls -f head=big"):
+            self.assertTrue(from_outside(cmd).startswith("block:"), cmd)
+        self.assertEqual(from_outside(f'gh pr create -R someone/free --title t --body-file "{path}"'), "allow")
+        self.assertEqual(from_outside("gh pr reopen 3 -R someone/free"), "allow")
+        self.assertEqual(from_outside("gh pr view 3 -R owner/repo"), "allow")
+        # A repository named through a variable cannot be checked; a failed read is not a 404.
+        self.assertTrue(from_outside(f'R=someone/free; gh pr create -R $R --title t --body-file "{path}"')
+                        .startswith("block:"))
+        self.extra_env["FAKE_GH_CONTENTS_ERROR"] = "gh: Server Error (HTTP 503) request id 404\n"
+        self.assertTrue(from_outside("gh pr reopen 3 -R someone/free").startswith("block:"))
+        del self.extra_env["FAKE_GH_CONTENTS_ERROR"]
+        # Other URL forms of GitHub that gh reads as another repo.
+        cmd = f'gh pr create --title t --body-file "{path}" --head feature --base master'
+        url = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=self.root, check=True,
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        for other in ("http://github.com/other/repo", "https://www.github.com/other/repo",
+                      "git://github.com/other/repo", "ssh://github.com/other/repo",
+                      "https://github.com:443/other/repo"):
+            git(self.root, "config", "remote.origin.pushurl", other)
+            self.assertTrue(self.bash(cmd).startswith("block:"), other)
+        # A URL that reads neither as a GitHub URL nor as a local path is refused.
+        git(self.root, "config", "remote.origin.pushurl", "github.com/other/repo")
+        self.assertTrue(self.bash(cmd).startswith("block:"))
+        git(self.root, "config", "--unset", "remote.origin.pushurl")
+        self.assertEqual(self.bash(cmd), "allow", url)
+        # A looser policy in the working tree does not override origin's.
+        policy = self.root / ".github" / "agent-policy.json"
+        loose = json.loads(policy.read_text(encoding="utf-8"))
+        loose["pr_max_added_lines"] = 100000
+        policy.write_text(json.dumps(loose), encoding="utf-8")
+        self.commit_lines(30)
+        self.assertIn("the cap is 20", self.bash(cmd))
 
     def test_literal_argument_forms_pass(self) -> None:
         self.commit_lines(5)

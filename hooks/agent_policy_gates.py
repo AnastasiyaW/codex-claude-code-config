@@ -224,6 +224,55 @@ def origin_policy(root: Path | None) -> dict | None:
     return None
 
 
+REPO_WORD = re.compile(r"(?:^|\s)(?:-R|--repo)(?:=|\s+)?[\"']?([^\s\"';&|]+)")
+PULLS_TARGET = re.compile(r"repos/([^/\s\"']+)/([^/\s\"']+)/pulls\b", re.I)
+
+
+def creates_or_reopens_pr(command: str) -> bool:
+    return bool(PR_CREATE_LOOSE.search(_plain(command)) or REOPEN.search(command)
+                or re.search(r"\bgh(?:\.exe)?\b[^\n;&|]*\bpr\b[^\n;&|]*\breopen\b", command)
+                or (PULLS_COLLECTION.search(command) and not _gh_api_read_only(command)))
+
+
+def target_policy_gate(command: str, root: Path | None) -> None:
+    """Outside a repository with a policy, a PR may still land in one: `-R owner/repo`, GH_REPO,
+    an API path (review 22). Each target repo's policy is read from GitHub; a repo with a policy
+    takes its PRs only from a clone of it, where the size is measured."""
+    named = [m.group(1) for m in REPO_WORD.finditer(command)]
+    named += [f"{m.group(1)}/{m.group(2)}" for m in PULLS_TARGET.finditer(command)]
+    if os.environ.get("GH_REPO"):
+        named.append(os.environ["GH_REPO"])
+    if any(re.search(r"[$`(%]", name) for name in named) or (
+            PULLS_COLLECTION.search(command) and not PULLS_TARGET.search(command)):
+        block("Name the repository literally (`-R owner/repo`, `repos/owner/repo/pulls`): a PR into a "
+              "repository with .github/agent-policy.json is opened only from a clone of it.")
+    slugs = set()
+    for name in named:
+        found = re.fullmatch(r"(?:(?:https?://)?(?:www\.)?github\.com/)?([^/\s:]+/[^/\s:]+?)(?:\.git)?/?",
+                             name.strip(), re.I)
+        if found:
+            slugs.add(found.group(1).lower())
+    if root is not None and not named:
+        slug = origin_slug(root)
+        if slug:
+            slugs.add(slug)
+    gh = shutil.which("gh") or "gh"
+    for slug in sorted(slugs):
+        try:
+            read = subprocess.run([gh, "api", f"repos/{slug}/contents/{POLICY.as_posix()}", "--jq", ".sha"],
+                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                                  env=count_env())
+        except (OSError, subprocess.SubprocessError) as err:
+            block(f"The policy of {slug} could not be read ({type(err).__name__}): open its PR from a clone of it.")
+        if read.returncode == 0:
+            log("BLOCK", HOOK, "pr-create", "policy repo from outside", slug)
+            block(f"{slug} has {POLICY.as_posix()}: open or reopen its PR from an up-to-date clone of {slug} "
+                  "(`cd <clone> && gh pr create ...`), where the size check runs.")
+        if read.returncode == 0 or "(HTTP 404)" not in read.stderr:
+            block(f"The policy of {slug} could not be read (gh exited {read.returncode}): "
+                  "open its PR from a clone of it.")
+
+
 def relative(root: Path, path: Path) -> str | None:
     try:
         return path.resolve().relative_to(root).as_posix().lower()
@@ -436,6 +485,28 @@ GITHUB_URL = re.compile(r"^(?:https://(?:[^@/\s]+@)?github\.com/|git@github\.com
                         r"([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.I)
 
 
+def gh_url_slug(url: str) -> str | None:
+    """owner/repo when gh would read this URL as a github.com repo, "" for another host or a
+    local path, None when it does not parse (the caller refuses). Any scheme, a port, `www.`
+    and scp-like `user@host:path` count, as in gh's ghrepo.FromURL (review 22)."""
+    url = url.strip()
+    if url.lower().startswith("file:") or re.match(r"^(?:[A-Za-z]:)?[/\\]", url):
+        return ""
+    found = re.match(r"^[A-Za-z][\w.+-]*://(?:[^@/]*@)?([^/:?#]+)(?::\d*)?(/[^?#]*)", url)
+    if not found:
+        found = re.match(r"^(?:[^@/:]+@)?([^/:]{2,}):(?!//)([^?#]+)$", url)
+    if not found:
+        return None
+    host, path = found.group(1).lower(), found.group(2)
+    host = host[4:] if host.startswith("www.") else host
+    if host != "github.com":
+        return ""
+    parts = [part for part in path.split("/") if part]
+    if len(parts) < 2:
+        return None
+    return f"{parts[0]}/{re.sub(r'(?i)[.]git$', '', parts[1])}".lower()
+
+
 def origin_slug(root: Path) -> str:
     """owner/repo of origin's configured GitHub URL; "" for any other URL. The configured value,
     not `remote get-url`: url.insteadOf may point that at a local repo (review 7)."""
@@ -456,8 +527,8 @@ def origin_slug(root: Path) -> str:
         return ""
     # gh also takes origin's push URL (pushurl, pushInsteadOf) when the fetch URL is not GitHub.
     for url in [used.stdout.strip(), *pushed.stdout.split()]:
-        rewritten = GITHUB_URL.match(url)
-        if rewritten and rewritten.group(1).lower() != found.group(1).lower():
+        rewritten = gh_url_slug(url)
+        if rewritten is None or (rewritten and rewritten != found.group(1).lower()):
             return ""
     return found.group(1).lower()
 
@@ -1330,9 +1401,11 @@ def on_tool(event: dict) -> None:
         if mentions_pr_create(command):
             block(f"`gh pr create`: {POLICY.as_posix()} does not parse ({err}); fix it before opening a PR.")
         raise
-    if policy is None and mentions_pr_create(command):
-        policy = origin_policy(root)
+    if mentions_pr_create(command):
+        policy = origin_policy(root) or policy
     if policy is None:
+        if creates_or_reopens_pr(command):
+            target_policy_gate(command, root)
         return
     try:
         pr_gate(command, root, policy)
