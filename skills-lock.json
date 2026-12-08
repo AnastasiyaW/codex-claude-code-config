@@ -1,8 +1,8 @@
 {
   "lockfile_version": 2,
-  "generated_at": "2026-12-04T19:20:24+00:00",
+  "generated_at": "2026-12-08T14:42:38+00:00",
   "skill_count": 60,
-  "aggregate_hash": "sha256:26b5cab0890112d7f730a5213f201f377a74556da4df8490e34c29c44cecdc73",
+  "aggregate_hash": "sha256:7b5ba5ecb5cd58f5bba9d232041f1634fb25da5693c3bf4efd44ea888acb0c3d",
   "skills": {
     "agent-harness-design": {
       "content_hash": "sha256:cfd4aaf33edb057442c681fd09dcc808ff9baa6b2717930724413dda595738e3",
@@ -587,8 +587,8 @@
       ]
     },
     "operational/gemini-delegate": {
-      "content_hash": "sha256:a98b77e862e96652000cd540f30ac02b88380c63ef5a63ec949f9b33a99c9fc0",
-      "size_bytes": 12505,
+      "content_hash": "sha256:791a0e3ebb0775682372777b47a7db47081bd6585485a9def9a75558a2e9e39e",
+      "size_bytes": 13158,
       "file_count": 1,
       "files": [
         "SKILL.md"
