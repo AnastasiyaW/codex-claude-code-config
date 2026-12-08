@@ -115,6 +115,27 @@ def _protected(r: dict, extra: list[str], boot: float, listeners: set[int] = fro
     return False
 
 
+# A scheduled run with its own deadline: sched_task.py kills the tree itself at --limit-min, and
+# Task Scheduler backs that up. 2026-12-08 the idle rule killed such runs every ~30 min: the
+# wrapper sits in wait() and spends no CPU by design, so a served folder kept vanishing.
+_SCHED_RUN = re.compile(r"sched_task\.py\s+run\b.*?--limit-min\s+(\d+(?:\.\d+)?)")
+
+
+def _bounded_run(r: dict) -> bool:
+    m = _SCHED_RUN.search(r["cmd"])
+    return bool(m) and r["age_min"] < float(m.group(1))
+
+
+def _descendants(pid: int, kids: dict[int, list[int]]) -> set[int]:
+    out, stack = set(), list(kids.get(pid, []))
+    while stack:
+        k = stack.pop()
+        if k not in out:
+            out.add(k)
+            stack.extend(kids.get(k, []))
+    return out
+
+
 def _protect_list() -> list[str]:
     f = STATE / "protect.txt"
     if not f.exists():
@@ -347,6 +368,15 @@ def analyse(s: dict, history: list[dict], do_kill: bool, hook_age: int = HOOK_MA
     listeners = _listening_pids()
     if s["ram_avail_gb"] < LOW_AVAIL_GB:
         findings.append(f"LOW MEMORY: {s['ram_avail_gb']} GB free of {s['ram_total_gb']}")
+    kids: dict[int, list[int]] = {}
+    for r in s["procs"]:
+        if r["parent_alive"]:
+            kids.setdefault(r["ppid"], []).append(r["pid"])
+    kept = {r["pid"] for r in s["procs"] if _protected(r, extra, boot, listeners)}
+    shielded: set[int] = set()
+    for r in s["procs"]:
+        if _bounded_run(r):
+            shielded |= {r["pid"]} | _descendants(r["pid"], kids)
     targets: dict[int, tuple[str, dict]] = {}
     for r in s["procs"]:
         if r["pid"] in mine:
@@ -355,8 +385,10 @@ def analyse(s: dict, history: list[dict], do_kill: bool, hook_age: int = HOOK_MA
             targets[r["pid"]] = ("HUNG HOOK", r)
         elif _runaway(r):
             targets[r["pid"]] = (_runaway(r), r)
-        elif _protected(r, extra, boot, listeners):
+        elif r["pid"] in kept or r["pid"] in shielded:
             continue
+        elif _descendants(r["pid"], kids) & kept:
+            continue                                  # kill_tree would take the protected child with it
         elif (not r["parent_alive"] and r["age_min"] >= _patience(r, ORPHAN_GRACE_MIN)
               and _idle_since(r, history, s["epoch"], _patience(r, ORPHAN_GRACE_MIN))):
             targets[r["pid"]] = ("ORPHAN", r)
