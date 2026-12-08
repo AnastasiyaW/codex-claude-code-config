@@ -18,7 +18,8 @@ sys.exit(1 if "BAD" in out else 0)
 
 
 def _git(repo, *args):
-    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+    # an inherited stdin handle can be invalid (a resumed app shell): WinError 6 in DuplicateHandle
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, stdin=subprocess.DEVNULL)
 
 
 def _hook(repo, command):
@@ -160,3 +161,24 @@ def test_non_commit_commands_are_untouched(tmp_path):
     _git(repo, "add", "a.txt")
     assert not _hook(repo, "git status")
     assert not _hook(repo, "git commit-tree HEAD^{tree}")
+
+
+ALIAS_UNDER_BAD_STDIN = """import ctypes, importlib.util, sys
+ctypes.windll.kernel32.SetStdHandle(-10, ctypes.c_void_p(0x1234))
+spec = importlib.util.spec_from_file_location("g", sys.argv[1])
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+print([(str(t), w) for t, w in g.commit_invocations("git sci -m x", g.Path(sys.argv[2]))])
+"""
+
+
+def test_alias_is_read_when_the_inherited_stdin_is_invalid(tmp_path):
+    """A resumed app shell hands child processes a dead stdin handle; git spawned without
+    stdin=DEVNULL then raised WinError 6 and the alias read as absent: the commit went unchecked."""
+    if sys.platform != "win32":
+        return
+    repo = _repo(tmp_path)
+    _git(repo, "config", "alias.sci", "!git commit")
+    out = subprocess.run([sys.executable, "-c", ALIAS_UNDER_BAD_STDIN, str(HOOK), str(repo)],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert out.stdout.strip() == str([(str(repo), False)]), out.stdout + out.stderr

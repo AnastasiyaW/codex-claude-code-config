@@ -1110,7 +1110,8 @@ def _git_alias(repo: Path | None, name: str) -> str | None:
         return None
     try:
         result = subprocess.run(["git", "-C", str(repo), "config", "--get", f"alias.{name}"],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=10,
+                                stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -1342,7 +1343,8 @@ def _run_commit_check(check: list[str], root: Path, worktree: bool, deadline: fl
               "a check that did not run is not a pass.")
     try:
         result = subprocess.run(argv, cwd=str(root), capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=remaining)
+                                encoding="utf-8", errors="replace", timeout=remaining,
+                                stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as err:
         log("BLOCK", HOOK, "commit-check-error", " ".join(check), repr(err)[:200])
         block(f"Commit check `{' '.join(check)}` could not run ({err!r}); "
