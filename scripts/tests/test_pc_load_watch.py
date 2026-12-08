@@ -103,6 +103,35 @@ def test_listening_server_is_not_idle():
     assert verdicts(rows, hist, listeners={40}) == {}
 
 
+def test_supervisor_of_protected_child_is_kept():
+    # 2026-12-08: idle wrappers were killed every ~30 min and took their protected children along.
+    wrap = f"{PY}w -I C:/ProgramData/w/run_hidden.py ssh.exe -N -D 127.0.0.1:1088 host"
+    rows = [
+        row(60, "pythonw.exe", wrap),                                               # idle wrapper
+        row(61, "ssh.exe", "ssh.exe -N -D 127.0.0.1:1088 host", ppid=60),           # tunnel: protected
+        row(62, "pythonw.exe", "pythonw.exe -I serve_wrapper.py"),                  # idle wrapper
+        row(63, "python.exe", "python.exe -I share.py --config x.json", ppid=62),   # listens on a port
+        row(64, "pythonw.exe", "pythonw.exe idle_wrapper.py"),                      # idle, nothing kept below
+        row(65, "python.exe", "python.exe idle_child.py", ppid=64),
+    ]
+    hist = [{"epoch": NOW - 31 * 60, "cpu": {f"{r['pid']}:{r['ctime']}": 5.0 for r in rows}}]
+    assert verdicts(rows, hist, listeners={63}) == {64: "IDLE 30+ min"}
+
+
+def test_bounded_scheduled_run_lives_until_its_limit():
+    def run(pid, limit, age):
+        return row(pid, "pythonw.exe", f"pythonw.exe sched_task.py run --name t{pid} --limit-min {limit} "
+                                       f"--ok-codes 0 -- python.exe job.py", age_min=age)
+    rows = [
+        run(70, 10080.0, 40),
+        row(71, "python.exe", "python.exe job.py", ppid=70),                        # child of a bounded run
+        run(72, 20.0, 40),                                                          # past its own limit
+        row(73, "python.exe", "python.exe job.py", ppid=72),
+    ]
+    hist = [{"epoch": NOW - 31 * 60, "cpu": {f"{r['pid']}:{r['ctime']}": 5.0 for r in rows}}]
+    assert verdicts(rows, hist) == {72: "IDLE 30+ min"}                  # 73 goes with 72
+
+
 def test_remount_only_when_hung_across_runs(tmp_path=None):
     import tempfile
     state = Path(tempfile.mkdtemp())
@@ -149,6 +178,8 @@ if __name__ == "__main__":
     test_idle_needs_history()
     test_busy_orphan_and_runaways()
     test_listening_server_is_not_idle()
+    test_supervisor_of_protected_child_is_kept()
+    test_bounded_scheduled_run_lives_until_its_limit()
     test_remount_only_when_hung_across_runs()
     test_mount_probe_flags_silence()
     print("ok")
