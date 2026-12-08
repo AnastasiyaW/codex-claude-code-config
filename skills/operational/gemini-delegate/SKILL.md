@@ -63,7 +63,7 @@ gemini -m <owner-selected-available-model> -p "..." # только slug, под�
 cat brief.md | gemini --skip-trust -p "Выполни бриф из stdin"   # передача контекста файлом
 ```
 
-- `--skip-trust` обязателен в новых папках (иначе интерактивный trust-prompt повесит вызов).
+- `--skip-trust` ставим только в папках, которые создали сами или уже проверили (иначе интерактивный trust-prompt повесит вызов). Флаг означает «доверять этой папке» (`gemini --help`: Trust the current workspace): Gemini примет её собственные настройки `.gemini/`, `.env` и MCP-серверы (документация Gemini CLI, Trusted Folders). В чужом клоне, распакованном архиве или папке с незнакомым `.gemini/` флаг не ставим: запускаем из своей чистой папки и передаём материал через stdin (`cat файл | gemini --skip-trust -p ...`).
 - Gemini сам подхватывает `GEMINI.md`/`AGENTS.md` из cwd, если в `~/.gemini/settings.json`
   задано `"context": {"fileName": ["GEMINI.md", "AGENTS.md"]}` — проектный контекст
   подхватывается без ручного дублирования (см. rule `cross-harness-agents-md.md`).
