@@ -230,7 +230,8 @@ PULLS_TARGET = re.compile(r"repos/([^/\s\"']+)/([^/\s\"']+)/pulls\b", re.I)
 
 def creates_or_reopens_pr(command: str) -> bool:
     return bool(PR_CREATE_LOOSE.search(_plain(command)) or REOPEN.search(command)
-                or re.search(r"\bgh(?:\.exe)?\b[^\n;&|]*\bpr\b[^\n;&|]*\breopen\b", command)
+                or re.search(r"\bgh(?:\.exe)?\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*pr\s+"
+                             r"(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*reopen\b", command)
                 or (PULLS_COLLECTION.search(command) and not _gh_api_read_only(command)))
 
 

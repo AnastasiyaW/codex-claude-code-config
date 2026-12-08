@@ -615,6 +615,10 @@ class PrCreateTest(Gates):
             self.assertTrue(from_outside(cmd).startswith("block:"), cmd)
         self.assertEqual(from_outside(f'gh pr create -R someone/free --title t --body-file "{path}"'), "allow")
         self.assertEqual(from_outside("gh pr reopen 3 -R someone/free"), "allow")
+        # The word "reopen" in a comment body or a search is not a reopen (review 23).
+        self.assertEqual(from_outside("gh pr comment 5 -R owner/repo --body 'please reopen'"), "allow")
+        self.assertEqual(from_outside("gh pr list -R owner/repo --search reopen"), "allow")
+        self.assertTrue(from_outside("gh -R owner/repo pr reopen 5").startswith("block:"))
         self.assertEqual(from_outside("gh pr view 3 -R owner/repo"), "allow")
         # A repository named through a variable cannot be checked; a failed read is not a 404.
         self.assertTrue(from_outside(f'R=someone/free; gh pr create -R $R --title t --body-file "{path}"')
