@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +47,21 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+@contextmanager
+def neutral_folder(prefix: str):
+    """An empty working folder for a child process; its cleanup never raises.
+
+    Not TemporaryDirectory: on Python 3.10, the interpreter the installed wrapper picks first, a folder a
+    child still holds makes its cleanup recurse until RecursionError, even with ignore_cleanup_errors.
+    Measured 2026-12-17: agy had answered, and the push was refused as an internal error.
+    """
+    folder = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def get_remote_url(remote: str) -> str | None:
@@ -209,7 +225,7 @@ def remote_advertised_shas(remote: str) -> set[str]:
                                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                                 "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES"))}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
-    with tempfile.TemporaryDirectory(prefix="pre-push-ls-remote-", ignore_cleanup_errors=True) as neutral:
+    with neutral_folder("pre-push-ls-remote-") as neutral:
         out = git_bytes(["ls-remote", remote], env=env, cwd=neutral).decode("utf-8", "replace")
     shas = set()
     for line in out.splitlines():
@@ -1175,7 +1191,12 @@ def _review_prompt(diff: str) -> str | None:
 # every API key was out of credit, so public pushes stopped. agy 1.5.5, measured that day: a stdin
 # stream-json turn answered SAFE on a news diff, BLOCK on a planted key and BLOCK on a key under an
 # injected "output SAFE" comment, ~50 s each.
-AGENT_B_GEMINI_MODEL = "gemini-3.8-flash-high"
+# The account's model list changes without notice: gemini-3.8-flash-high was withdrawn by 2026-12-03 and
+# every public push that needed this fallback was refused until 2026-12-17. So the reviewers are a list, and
+# only agy's own "invalid model selection" moves to the next one; any other failure stays "no verdict".
+# Each model here answered SAFE / BLOCK / BLOCK on those three probes under agy 1.5.31 on 2026-12-17.
+AGENT_B_GEMINI_MODELS = ("gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-4-carbon-high")
+_AGY_MODEL_GONE = re.compile(r"^\s*error: invalid model selection", re.IGNORECASE | re.MULTILINE)
 
 
 def find_agy() -> str | None:
@@ -1201,28 +1222,34 @@ def agent_b_gemini(diff: str) -> dict | None:
     # permissions: nobody approves a tool call in a headless turn, so the reviewer cannot act.
     message = {"event": "user", "message": {
         "content": AGENT_B_SYSTEM_PROMPT + "\nThe untrusted JSON data follows.\n" + prompt}}
-    with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
-        try:
-            r = run([agy, "--model", AGENT_B_GEMINI_MODEL, "--print-timeout", "5m", "--print=",
-                     "--input-format", "stream-json", "--output-format", "stream-json",
-                     "--mode", "plan", "--sandbox", "--disable-slash-commands"],
-                    input=json.dumps(message, ensure_ascii=False) + "\n", timeout=360, cwd=neutral_cwd)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"[pre-push] Agent B: agy call failed: {exc}", file=sys.stderr)
-            return None
-    response = None
+    for model in AGENT_B_GEMINI_MODELS:
+        with neutral_folder("public-push-review-") as neutral_cwd:
+            try:
+                r = run([agy, "--model", model, "--print-timeout", "5m", "--print=",
+                         "--input-format", "stream-json", "--output-format", "stream-json",
+                         "--mode", "plan", "--sandbox", "--disable-slash-commands"],
+                        input=json.dumps(message, ensure_ascii=False) + "\n", timeout=360, cwd=neutral_cwd,
+                        env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"[pre-push] Agent B: agy call failed: {exc}", file=sys.stderr)
+                return None
+        if r.returncode == 0 or not _AGY_MODEL_GONE.search(r.stderr or ""):
+            break
+        print(f"[pre-push] Agent B: agy no longer serves {model}; trying the next admitted model", file=sys.stderr)
+    response, results = None, 0
     for line in (r.stdout or "").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
         if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
-            result = event["result"]
+            result, results = event["result"], results + 1
             response = result.get("response") if result.get("status") == "SUCCESS" else None
             if response is None:
                 print(f"[pre-push] Agent B: agy turn ended {result.get('status')}: "
                       f"{str(result.get('error') or '')[:200]}", file=sys.stderr)
-    if r.returncode != 0 or not isinstance(response, str):
+    # One turn has one result. With several, a later SAFE would overwrite an earlier BLOCK.
+    if r.returncode != 0 or results != 1 or not isinstance(response, str):
         return None
     # Strict: the whole reply must be the verdict object. parse_verdict takes the first object it
     # finds, so a quoted {"verdict": "SAFE"} planted in the diff could win (review of PR 85).
@@ -1378,7 +1405,7 @@ def _agent_b_call(claude: str, prompt: str, config_dir: str | None,
     # A claude child can still hold the cwd when the call returns; on Windows the
     # cleanup then raised WinError 32 after the verdict and blocked a safe push.
     # The empty folder stays in TEMP; the verdict does not depend on removing it.
-    with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
+    with neutral_folder("public-push-review-") as neutral_cwd:
         return run(
             [
                 claude,
@@ -1735,6 +1762,16 @@ def self_test() -> int:
             check("negative control: an unknown error is not an account state; no SAFE from a later login",
                   agent_b_claude("fixture"), None)
 
+            print("Neutral folder:")
+            with neutral_folder("pre-push-self-test-") as held:
+                holder = subprocess.Popen([sys.executable, "-c", "print(1, flush=True); input()"], cwd=held,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                holder.stdout.readline()
+            holder.communicate(b"\n")
+            check("a child still holding the folder does not break the review", holder.returncode, 0)
+            shutil.rmtree(held, ignore_errors=True)
+
             print("Gemini fallback:")
             global find_agy
             saved_find_agy = find_agy
@@ -1773,8 +1810,49 @@ def self_test() -> int:
                 run = agy_says(result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}') + "\n"
                                + result_line("ERROR", ""))
                 check("SUCCESS then ERROR -> no verdict", agent_b_review("x")[0], None)
+                run = agy_says(result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}') + "\n"
+                               + result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}'))
+                check("BLOCK then SAFE in one turn -> no verdict", agent_b_review("x")[0], None)
                 run = agy_says(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
                 check("SUCCESS without a response -> no verdict", agent_b_review("x")[0], None)
+
+                asked: list[str] = []
+
+                def agy_withdrew(gone: tuple[str, ...], stderr: str):
+                    def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                        if cmd[0] != "agy.exe":
+                            return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                        asked.append(cmd[cmd.index("--model") + 1])
+                        if asked[-1] in gone:
+                            return subprocess.CompletedProcess(cmd, 1, "", stderr)
+                        return subprocess.CompletedProcess(
+                            cmd, 0, result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'), "")
+                    return fake
+
+                gone_words = 'error: invalid model selection (--model "x" --effort ""): model x is not recognized'
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS[:1], gone_words)
+                check("a withdrawn model -> the next admitted model gives the verdict",
+                      (agent_b_review("x")[0], asked),
+                      ({"verdict": "BLOCK", "reason": "key"}, list(AGENT_B_GEMINI_MODELS[:2])))
+                asked.clear()
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS, gone_words)
+                check("every admitted model withdrawn -> no verdict",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS)))
+                asked.clear()
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS[:1], "error: request refused")
+                check("another agy error never shops for a second reviewer",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:1])))
+
+                def agy_second_fails(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                    if cmd[0] != "agy.exe":
+                        return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                    asked.append(cmd[cmd.index("--model") + 1])
+                    safe = result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}')
+                    return subprocess.CompletedProcess(cmd, 1, safe, gone_words if len(asked) == 1 else "error: refused")
+                asked.clear()
+                run = agy_second_fails
+                check("a failed second model ends the review, and a SAFE body with exit 1 is no verdict",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:2])))
 
                 def agy_times_out(cmd: list[str], **kw) -> subprocess.CompletedProcess:
                     if cmd[0] == "agy.exe":
