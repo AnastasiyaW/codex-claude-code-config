@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +47,21 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+@contextmanager
+def neutral_folder(prefix: str):
+    """An empty working folder for a child process; its cleanup never raises.
+
+    Not TemporaryDirectory: on Python 3.10, the interpreter the installed wrapper picks first, a folder a
+    child still holds makes its cleanup recurse until RecursionError, even with ignore_cleanup_errors.
+    Measured 2026-12-17: agy had answered, and the push was refused as an internal error.
+    """
+    folder = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def get_remote_url(remote: str) -> str | None:
@@ -209,7 +225,7 @@ def remote_advertised_shas(remote: str) -> set[str]:
                                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                                 "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES"))}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
-    with tempfile.TemporaryDirectory(prefix="pre-push-ls-remote-", ignore_cleanup_errors=True) as neutral:
+    with neutral_folder("pre-push-ls-remote-") as neutral:
         out = git_bytes(["ls-remote", remote], env=env, cwd=neutral).decode("utf-8", "replace")
     shas = set()
     for line in out.splitlines():
@@ -1207,7 +1223,7 @@ def agent_b_gemini(diff: str) -> dict | None:
     message = {"event": "user", "message": {
         "content": AGENT_B_SYSTEM_PROMPT + "\nThe untrusted JSON data follows.\n" + prompt}}
     for model in AGENT_B_GEMINI_MODELS:
-        with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
+        with neutral_folder("public-push-review-") as neutral_cwd:
             try:
                 r = run([agy, "--model", model, "--print-timeout", "5m", "--print=",
                          "--input-format", "stream-json", "--output-format", "stream-json",
@@ -1388,7 +1404,7 @@ def _agent_b_call(claude: str, prompt: str, config_dir: str | None,
     # A claude child can still hold the cwd when the call returns; on Windows the
     # cleanup then raised WinError 32 after the verdict and blocked a safe push.
     # The empty folder stays in TEMP; the verdict does not depend on removing it.
-    with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
+    with neutral_folder("public-push-review-") as neutral_cwd:
         return run(
             [
                 claude,
@@ -1744,6 +1760,16 @@ def self_test() -> int:
             run = other_error_then_ok
             check("negative control: an unknown error is not an account state; no SAFE from a later login",
                   agent_b_claude("fixture"), None)
+
+            print("Neutral folder:")
+            with neutral_folder("pre-push-self-test-") as held:
+                holder = subprocess.Popen([sys.executable, "-c", "print(1, flush=True); input()"], cwd=held,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                holder.stdout.readline()
+            holder.communicate(b"\n")
+            check("a child still holding the folder does not break the review", holder.returncode, 0)
+            shutil.rmtree(held, ignore_errors=True)
 
             print("Gemini fallback:")
             global find_agy
