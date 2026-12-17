@@ -1813,6 +1813,17 @@ def self_test() -> int:
                 check("another agy error never shops for a second reviewer",
                       (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:1])))
 
+                def agy_second_fails(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                    if cmd[0] != "agy.exe":
+                        return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                    asked.append(cmd[cmd.index("--model") + 1])
+                    safe = result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}')
+                    return subprocess.CompletedProcess(cmd, 1, safe, gone_words if len(asked) == 1 else "error: refused")
+                asked.clear()
+                run = agy_second_fails
+                check("a failed second model ends the review, and a SAFE body with exit 1 is no verdict",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:2])))
+
                 def agy_times_out(cmd: list[str], **kw) -> subprocess.CompletedProcess:
                     if cmd[0] == "agy.exe":
                         raise subprocess.TimeoutExpired(cmd, 360)
