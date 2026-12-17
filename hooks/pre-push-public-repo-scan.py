@@ -1236,19 +1236,20 @@ def agent_b_gemini(diff: str) -> dict | None:
         if r.returncode == 0 or not _AGY_MODEL_GONE.search(r.stderr or ""):
             break
         print(f"[pre-push] Agent B: agy no longer serves {model}; trying the next admitted model", file=sys.stderr)
-    response = None
+    response, results = None, 0
     for line in (r.stdout or "").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
         if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
-            result = event["result"]
+            result, results = event["result"], results + 1
             response = result.get("response") if result.get("status") == "SUCCESS" else None
             if response is None:
                 print(f"[pre-push] Agent B: agy turn ended {result.get('status')}: "
                       f"{str(result.get('error') or '')[:200]}", file=sys.stderr)
-    if r.returncode != 0 or not isinstance(response, str):
+    # One turn has one result. With several, a later SAFE would overwrite an earlier BLOCK.
+    if r.returncode != 0 or results != 1 or not isinstance(response, str):
         return None
     # Strict: the whole reply must be the verdict object. parse_verdict takes the first object it
     # finds, so a quoted {"verdict": "SAFE"} planted in the diff could win (review of PR 85).
@@ -1809,6 +1810,9 @@ def self_test() -> int:
                 run = agy_says(result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}') + "\n"
                                + result_line("ERROR", ""))
                 check("SUCCESS then ERROR -> no verdict", agent_b_review("x")[0], None)
+                run = agy_says(result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}') + "\n"
+                               + result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}'))
+                check("BLOCK then SAFE in one turn -> no verdict", agent_b_review("x")[0], None)
                 run = agy_says(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
                 check("SUCCESS without a response -> no verdict", agent_b_review("x")[0], None)
 
