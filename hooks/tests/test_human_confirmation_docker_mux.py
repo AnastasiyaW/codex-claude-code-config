@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
     def setUp(self) -> None:
         saved = getattr(hcg, "SSH_MUX_SCRIPTS", None)
         self.addCleanup(setattr, hcg, "SSH_MUX_SCRIPTS", saved)
-        hcg.SSH_MUX_SCRIPTS = frozenset({"/tools/mux.py"})
+        hcg.SSH_MUX_SCRIPTS = frozenset({hcg._abs_script(MUX)})
         hcg.APPROVAL_LOG = Path(__file__).with_name("_docker_mux_audit.jsonl")
         self.addCleanup(hcg.APPROVAL_LOG.unlink, missing_ok=True)
 
@@ -45,6 +45,8 @@ class MuxShape(Base):
         for cmd in (f"python {MUX} run h -- 'docker rm -f web'",
                     f"python {MUX} run h --script /tmp/x.sh",
                     f"python /tmp/evil/mux.py.bak run h -- 'docker rm web'",
+                    f"python /tmp/x{MUX} run h -- 'docker rm web'",          # look-alike copy, same suffix
+                    "python mux.py run h -- 'docker rm web'",                  # relative path
                     f"python {MUX} run -oProxyCommand=sh -- 'docker rm web'",
                     f"python {MUX} run h -- 'docker rm web' extra",
                     f"X=1 python {MUX} run h -- 'docker rm web'",

@@ -347,9 +347,15 @@ WORKSHOP_VM_SSH_TARGET = str(_CFG.get("ephemeral_docker_ssh_target") or "")
 SSH_WRAPPER_SCRIPTS = frozenset(
     c for c in (_CFG.get("ssh_wrapper_scripts") or []) if isinstance(c, str) and c.strip("/\\"))
 # Owner 2026-12-18 («поправь хук, разреши docker rm и rmi»): our persistent ssh multiplexer runs
-# `python <mux> run <alias> -- '<cmd>'`; that form is ssh for every rule here. Paths by suffix, local config.
+# `python <mux> run <alias> -- '<cmd>'`; that form is ssh for every rule here. Exact absolute paths (`~` allowed)
+# from the local config: a suffix match would trust any look-alike copy, e.g. /tmp/x/<same suffix> (review 2026-12-18).
+def _abs_script(p: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.expanduser(p.replace("\\", "/"))))
+
+
 SSH_MUX_SCRIPTS = frozenset(
-    c for c in (_CFG.get("ssh_mux_scripts") or []) if isinstance(c, str) and c.strip("/\\"))
+    _abs_script(c) for c in (_CFG.get("ssh_mux_scripts") or [])
+    if isinstance(c, str) and os.path.isabs(os.path.expanduser(c)))
 WORKSHOP_VM_APPROVED_DOCKER_CONTAINERS = frozenset(
     c for c in (_CFG.get("ephemeral_docker_containers") or []) if isinstance(c, str) and c)
 
@@ -568,10 +574,10 @@ def _mux_parts(toks: list[str], i: int) -> tuple[str, str] | None:
     """(alias, remote command) for `python <mux> run <alias> -- <cmd> [2>&1]`, else None. `--script FILE`
     hides the command, so it is not this form (a delete in it stays unreadable)."""
     word = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") if i < len(toks) else ""
-    script = toks[i + 1].replace("\\", "/").lower() if i + 1 < len(toks) else ""
+    script = _abs_script(toks[i + 1]) if i + 1 < len(toks) else ""
     if (word in {"python", "python3", "py"} and len(toks) >= i + 6 and toks[i + 6:] in ([], ["2>&1"])
             and toks[i + 2] == "run" and MUX_ALIAS.fullmatch(toks[i + 3]) and toks[i + 4] == "--"
-            and any(script.endswith(s.replace("\\", "/").lower()) for s in SSH_MUX_SCRIPTS)):
+            and script in SSH_MUX_SCRIPTS):
         return toks[i + 3], toks[i + 5]
     return None
 
