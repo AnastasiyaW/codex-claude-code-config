@@ -125,6 +125,31 @@ class BackslashPath(Base):
         self.ps(False)
         self.assertIsNone(hcg.docker_rm_targets(mux("sudo docker rm alpha2", script=self.BS)))
 
+    def test_remote_command_keeps_posix_escapes(self) -> None:
+        # review of #134: the remote shell resolves `\t` to `t`, so the hook must check /data/x
+        self.ps(True)
+        self.assertEqual(hcg.remote_command(r"ssh host1 rm /da\ta/x"), "rm /data/x")
+        self.assertEqual(hcg.remote_command(mux(r"rm /da\ta/x", script=self.BS)), r"rm /da\ta/x")  # quoted: as sent
+        self.assertEqual(hcg.delete_targets(hcg.remote_command(r"ssh host1 rm /da\ta/x")), ["/data/x"])
+
+    def test_powershell_backtick_is_unparsed(self) -> None:
+        self.ps(True)
+        self.assertEqual(hcg.remote_command('ssh host1 "echo hi`nrm -rf /data/x"'), hcg.UNPARSED)
+        self.assertEqual(hcg.remote_command(mux("docker rm a`nrm -rf /x", script=self.BS).replace("'", '"')),
+                         hcg.UNPARSED)
+        self.assertEqual(hcg.remote_command("ssh host1 'echo `n'"), "echo `n")          # literal in single quotes
+        self.ps(False)
+        self.assertNotEqual(hcg.remote_command('ssh host1 "echo hi`nx"'), hcg.UNPARSED)  # bash: not this rule
+
+    def test_script_word_only_after_python(self) -> None:
+        self.ps(True)
+        self.assertEqual(hcg.ps_script_word(r"python C:\a\b.py run x"), "python C:/a/b.py run x")
+        self.assertEqual(hcg.ps_script_word(r"ssh C:\a\b run x"), r"ssh C:\a\b run x")
+        self.assertEqual(hcg.ps_script_word(r"python C:\a\$b.py run"), r"python C:\a\$b.py run")  # expands
+        self.assertEqual(hcg.ps_script_word(r"python 'C:\a\b.py' run"), r"python 'C:\a\b.py' run")
+        self.ps(False)
+        self.assertEqual(hcg.ps_script_word(r"python C:\a\b.py run x"), r"python C:\a\b.py run x")
+
     def test_powershell_lookalikes_still_refused(self) -> None:
         self.ps(True)
         copy = _DIR / "copy3" / "tools"
