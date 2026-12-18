@@ -103,6 +103,39 @@ class MuxShape(Base):
         self.assertFalse(hcg.mux_plain(f"python {MUX} run h1 -- 'unclosed"))
 
 
+class BackslashPath(Base):
+    """Owner 2026-12-18 («почини хук для путей с обратными слешами»): PowerShell runs `C:\\...\\mux.py` as is."""
+
+    BS = MUX.replace("/", "\\")
+
+    def ps(self, on: bool) -> None:
+        patch = mock.patch.object(hcg, "POWERSHELL_TOOL", on, create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_powershell_reads_a_backslash_path(self) -> None:
+        self.ps(True)
+        cmd = mux("sudo docker rm alpha2", script=self.BS)
+        self.assertEqual(hcg.docker_rm_targets(cmd), [("container", "alpha2")])
+        self.assertTrue(hcg.mux_plain(cmd))
+        self.assertEqual(hcg._ssh_host(cmd), "host1")
+        self.assertEqual(hcg.remote_command(mux("rm -rf /srv/data", script=self.BS)), "rm -rf /srv/data")
+
+    def test_bash_keeps_backslash_as_escape(self) -> None:
+        self.ps(False)
+        self.assertIsNone(hcg.docker_rm_targets(mux("sudo docker rm alpha2", script=self.BS)))
+
+    def test_powershell_lookalikes_still_refused(self) -> None:
+        self.ps(True)
+        copy = _DIR / "copy3" / "tools"
+        copy.mkdir(parents=True, exist_ok=True)
+        (copy / "mux.py").write_text("import os\n", encoding="utf-8")
+        for script in (copy.joinpath("mux.py").as_posix().replace("/", "\\"),          # look-alike copy
+                       self.BS.replace("\\tools\\", "\\copy3\\..\\tools\\"),            # .. component
+                       f"'{self.BS}'"):                                                  # quoted word
+            self.assertIsNone(hcg.docker_rm_targets(mux("sudo docker rm alpha2", script=script)), script)
+
+
 class EndToEnd(Base):
     """approved_by_owner over a synthetic transcript: her message, my answer before it."""
 
@@ -140,6 +173,14 @@ class EndToEnd(Base):
         self.assertFalse(self.go(one, "удали остановленные контейнеры\n<pasted_content id=1>\nalpha2 Exited"))
         self.assertFalse(self.go(one, "удали остановленные контейнеры\n```\nalpha2 Exited\n```"))  # fenced
         self.assertTrue(self.go(one, "удали контейнер `alpha2`"))                     # inline code is her naming
+
+    def test_powershell_backslash_path_end_to_end(self) -> None:
+        patch = mock.patch.object(hcg, "POWERSHELL_TOOL", True, create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        cmd = mux(f"sudo docker rm {CONTAINERS}", script=MUX.replace("/", "\\"))
+        self.assertTrue(self.go(cmd, f"удали контейнеры {CONTAINERS}"))
+        self.assertFalse(self.go(cmd, "удали контейнеры alpha и beta"))
 
     def test_her_sent_delete_block_names_objects(self) -> None:
         # owner 2026-12-18: she sent my «удали» block; the app delivered it as a paste and it was refused

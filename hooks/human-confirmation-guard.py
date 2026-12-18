@@ -575,6 +575,19 @@ def _probe_cmd(toks: list[str], i: int) -> str | None:
 
 
 MUX_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+# Owner 2026-12-18 («почини хук для путей с обратными слешами»): PowerShell does not escape with a backslash, so
+# `python D:\tools\mux.py run ...` runs that very file there. Bash would run `D:toolsmux.py` instead, so the
+# backslash stays an escape for Bash. Set by main() from the tool name; ssh/mux words are split with it.
+POWERSHELL_TOOL = False
+
+
+def split_words(segment: str) -> list[str]:
+    """shlex.split(segment, posix=True), with the backslash literal when the command runs in PowerShell."""
+    lex = shlex.shlex(segment, posix=True)
+    lex.whitespace_split, lex.commenters = True, ""
+    if POWERSHELL_TOOL:
+        lex.escape = ""
+    return list(lex)
 
 
 def _mux_parts(toks: list[str], i: int) -> tuple[str, str] | None:
@@ -610,7 +623,7 @@ def mux_plain(segment: str) -> bool:
     """The segment is exactly `python <mux> run <alias> -- '<cmd>'`: no wrappers, env or options before it,
     and the mux script is the trusted file itself."""
     try:
-        toks = shlex.split(segment, posix=True)
+        toks = split_words(segment)
     except ValueError:
         return False
     return bool(toks) and _mux_parts(toks, 0) is not None and _mux_script_trusted(toks[1], segment)
@@ -647,7 +660,7 @@ def remote_command(segment: str) -> str | None:
     if body is not None:
         return body
     try:
-        toks = shlex.split(segment, posix=True)
+        toks = split_words(segment)
     except ValueError:
         return UNPARSED if re.match(r"\s*(?:\S*/)?(?:tailscale\s+)?ssh(?:\.exe)?\s", segment) else None
     i = 0
@@ -2813,7 +2826,7 @@ TRANSFER_DIRS = (".claude/transfers", ".agent/transfers", ".codex/transfers")
 
 def _ssh_host(cmd: str) -> str | None:
     try:
-        toks = shlex.split(cmd.strip(), posix=True)
+        toks = split_words(cmd.strip())
     except ValueError:
         return None
     mux = _mux_parts(toks, 0) if toks else None
@@ -3208,7 +3221,7 @@ def _collect_remote(cmd: str, out: set[str], local: set[str]) -> None:
 
 def _is_ssh_segment(seg: str) -> bool:
     try:
-        toks = shlex.split(seg, posix=True)
+        toks = split_words(seg)
     except ValueError:
         return False
     i = 0
@@ -3574,9 +3587,11 @@ def zombie_taskkill(cmd: str) -> dict[str, str] | None:
 
 
 def main() -> None:
+    global POWERSHELL_TOOL
     event = read_event()
     if event.get("tool_name") not in {"Bash", "PowerShell"}:
         allow()
+    POWERSHELL_TOOL = event.get("tool_name") == "PowerShell"
     cmd = bash_command(event.get("tool_input", {}))
     if not cmd:
         allow()
