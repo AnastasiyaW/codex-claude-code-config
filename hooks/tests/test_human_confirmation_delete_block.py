@@ -84,6 +84,21 @@ class CopyReadyBlock(DeleteBlock):
         self.assertFalse(self.ok(ssh(A, r"E:\VMs\keep-me"), "да", COPY_ANSWER))       # unlisted extra
         self.assertFalse(self.ok(ssh(A), f"не удаляй\n{A}", COPY_ANSWER))             # negation
 
+    def test_closer_is_not_an_opener(self) -> None:
+        # review PR 132: the closing fence of an example must not open a block for the prose after it
+        keep = r"E:\VMs\keep-me"
+        trick = f"Пример:\n{FENCE}\nls\n{FENCE}\nудали\n{keep}\n{FENCE}\n"
+        self.assertIsNone(hcg.delete_block(trick))
+        # a bare yes to it still passes through the older full-path-in-answer rule (same on origin/main);
+        # what this guards is that no block, and so no block-only widening, is read from it
+        lead = f"{FENCE}\n**Удаление**\n{FENCE}\n{keep}\n{FENCE}\n"
+        self.assertIsNone(hcg.delete_block(lead))
+        self.assertIsNone(hcg.delete_block(f"{FENCE}\nудали\n{A}\n"))                 # unterminated
+
+    def test_crlf(self) -> None:
+        self.assertEqual(hcg.delete_block(COPY_ANSWER.replace("\n", "\r\n")).split(), [A, B])
+        self.assertEqual(hcg.delete_block(ANSWER.replace("\n", "\r\n")).split(), [A, B])
+
 
 if __name__ == "__main__":
     unittest.main()

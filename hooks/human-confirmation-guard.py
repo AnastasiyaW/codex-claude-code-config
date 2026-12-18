@@ -1175,20 +1175,42 @@ CONFIRM_ONLY = re.compile(
 # the one delete proposal format is a line starting «Удаление» followed by a fenced block of full paths.
 # A bare yes to an answer with that block approves exactly those paths (drive-root entries and files
 # included); paths mentioned elsewhere in the answer do not count, and the irreplaceable still needs her words.
-DELETE_BLOCK = re.compile(r"^[ \t>*_#]*удаление\b[^\n]*\n[ \t]*```[^\n]*\n(.*?)\n[ \t]*```",
-                          re.IGNORECASE | re.MULTILINE | re.DOTALL)
+DELETE_LEAD = re.compile(r"^[ \t>*_#]*удаление\b", re.IGNORECASE)
 # Owner 2026-12-18 («не на получение "да" от меня, а на формирование списка на удаление с текстом «удали» в
 # начале, чтобы я копировала и отправляла»): the copy-ready shape is a fenced block whose first line is the
 # word «удали»; she copies the whole block and sends it, so her message is her own «удали» + every path.
-COPY_BLOCK = re.compile(r"^[ \t]*```[^\n]*\n[ \t]*удали(?:те)?[ \t]*:?[ \t]*\n(.*?)\n[ \t]*```",
-                        re.IGNORECASE | re.MULTILINE | re.DOTALL)
+COPY_LEAD = re.compile(r"^[ \t]*удали(?:те)?[ \t]*:?[ \t]*$", re.IGNORECASE)
+FENCE_LINE = re.compile(r"^[ \t]*```")
+
+
+def _fenced_blocks(text: str) -> list[tuple[str, list[str]]]:
+    """(line before the opening fence, body lines) of every fenced block, read line by line with an
+    open/closed state (review PR 132: a regex let the closer of one block open the next, so prose after
+    it counted as a block). An unterminated block is not a block."""
+    out, before, body, prev = [], "", None, ""
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if body is None:
+            if FENCE_LINE.match(line):
+                before, body = prev, []
+            prev = line
+        elif FENCE_LINE.match(line):
+            out.append((before, body))
+            body, prev = None, ""
+        else:
+            body.append(line)
+    return out
 
 
 def delete_block(answer: str) -> str | None:
-    """The full-path lines of the last proposal block in my answer: an «Удаление» block or a copy-ready
-    block that starts with «удали». None when there is none."""
-    found = [(m.start(), m.group(1)) for rx in (DELETE_BLOCK, COPY_BLOCK) for m in rx.finditer(answer or "")]
-    return max(found)[1] if found else None
+    """The full-path lines of the last proposal block in my answer: a block right under a line starting
+    «Удаление», or a copy-ready block whose first line is «удали». None when there is none."""
+    found = None
+    for before, body in _fenced_blocks(answer or ""):
+        if body and COPY_LEAD.match(body[0]):
+            found = "\n".join(body[1:])
+        elif DELETE_LEAD.match(before):
+            found = "\n".join(body)
+    return found
 
 
 # "да /full/path" to my proposal: a go-ahead that names exactly what it covers (owner 2026-10-11).
@@ -2619,7 +2641,7 @@ def _row_delete_approval(rows: list[tuple[str, str]], cmd: str, prompt: str, ans
     if CONFIRM_ONLY.fullmatch(prompt):
         named_in = delete_block(answer)
         if named_in is None:
-            return False, "a bare 'yes' approves rows only when my answer lists them in an «Удаление» block"
+            return False, "a bare 'yes' approves rows only when my answer lists them in an «Удаление» or «удали» block"
     elif NOT_A_GO.search(prompt) or ROW_KEEP.search(prompt):
         return False, "the request negates, hesitates or asks a question"
     elif not DB_DROP_INTENT.search(prompt):
@@ -2783,7 +2805,7 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
     if CONFIRM_ONLY.fullmatch(prompt):
         block = delete_block(answer)
         if block is None:
-            return False, "a bare 'yes' approves docker objects only from an «Удаление» block in my answer"
+            return False, "a bare 'yes' approves docker objects only from an «Удаление» or «удали» block in my answer"
         source, own = block, False
     elif NOT_A_GO.search(words):
         return False, "the request negates, hesitates or asks a question"
@@ -2795,7 +2817,7 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
     unnamed = [n for k, n in targets if not _named(source, n) and not (
         k == "volume" and re.search(r"/volumes/" + re.escape(n) + r"(?![\w.\-/])", source))]
     if unnamed:
-        return False, f"docker objects not named in the request or the «Удаление» block: {', '.join(unnamed)}"
+        return False, f"docker objects not named in the request or the «Удаление»/«удали» block: {', '.join(unnamed)}"
     host = _ssh_host(cmd)
     copies = {n: _verified_copy(n, host, event) for k, n in targets if k == "volume" and DOCKER_DATA_VOLUME.search(n)}
     data = [n for n, proof in copies.items() if not proof]
