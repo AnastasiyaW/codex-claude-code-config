@@ -575,6 +575,27 @@ def _probe_cmd(toks: list[str], i: int) -> str | None:
 
 
 MUX_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+# Owner 2026-12-18 («почини хук для путей с обратными слешами»): PowerShell does not escape with a backslash, so
+# `python D:\tools\mux.py run ...` runs that very file there. Bash would run `D:toolsmux.py` instead, so the
+# backslash stays an escape for Bash. Only the local script word is read the PowerShell way: the remote command
+# runs in a POSIX shell, so it keeps POSIX parsing (review of #134). Set by main() from the tool name.
+POWERSHELL_TOOL = False
+PS_SCRIPT_WORD = re.compile(r"(?:[A-Za-z]:|~)\\[A-Za-z0-9_.\\-]+")   # unquoted, nothing PowerShell expands
+PS_PYTHON_WORD = re.compile(r"(?:\S*[\\/])?(?:python3?|py)(?:\.exe)?", re.IGNORECASE)
+
+
+def ps_script_word(segment: str) -> str:
+    """Under PowerShell, a leading `python X:\\...\\script.py` gets its script word written with `/`, which is
+    the file PowerShell runs; everything else in the segment is left as it is."""
+    if POWERSHELL_TOOL:
+        m = re.match(r"(\s*(\S+)\s+)(\S+)(?=\s|$)", segment)
+        if m and PS_PYTHON_WORD.fullmatch(m.group(2)) and PS_SCRIPT_WORD.fullmatch(m.group(3)):
+            return m.group(1) + m.group(3).replace("\\", "/") + segment[m.end():]
+    return segment
+
+
+def split_words(segment: str) -> list[str]:
+    return shlex.split(ps_script_word(segment), posix=True)
 
 
 def _mux_parts(toks: list[str], i: int) -> tuple[str, str] | None:
@@ -609,6 +630,7 @@ def _mux_script_trusted(tok: str, segment: str) -> bool:
 def mux_plain(segment: str) -> bool:
     """The segment is exactly `python <mux> run <alias> -- '<cmd>'`: no wrappers, env or options before it,
     and the mux script is the trusted file itself."""
+    segment = ps_script_word(segment)
     try:
         toks = shlex.split(segment, posix=True)
     except ValueError:
@@ -637,6 +659,17 @@ def _cmd_c_body(segment: str) -> str | None:
 
 
 def remote_command(segment: str) -> str | None:
+    """_remote_command, UNPARSED under PowerShell when the segment has any backtick: there `n, `0 ... become
+    real characters (a newline starts a second remote command) that the POSIX parse never sees. Any backtick,
+    not only outside single quotes: quote pairing without PowerShell's rules was bypassed by `"echo \\'`n..."`
+    (review of #134, round 2)."""
+    remote = _remote_command(segment)
+    if remote is not None and POWERSHELL_TOOL and "`" in segment:
+        return UNPARSED
+    return remote
+
+
+def _remote_command(segment: str) -> str | None:
     """The command a `[timeout N] ssh [opts] host CMD` / `tailscale ssh host CMD` segment runs remotely.
 
     A delete sent over ssh is the same delete: review 2026-10-06 found a plain
@@ -647,7 +680,7 @@ def remote_command(segment: str) -> str | None:
     if body is not None:
         return body
     try:
-        toks = shlex.split(segment, posix=True)
+        toks = split_words(segment)
     except ValueError:
         return UNPARSED if re.match(r"\s*(?:\S*/)?(?:tailscale\s+)?ssh(?:\.exe)?\s", segment) else None
     i = 0
@@ -2813,7 +2846,7 @@ TRANSFER_DIRS = (".claude/transfers", ".agent/transfers", ".codex/transfers")
 
 def _ssh_host(cmd: str) -> str | None:
     try:
-        toks = shlex.split(cmd.strip(), posix=True)
+        toks = split_words(cmd.strip())
     except ValueError:
         return None
     mux = _mux_parts(toks, 0) if toks else None
@@ -3208,7 +3241,7 @@ def _collect_remote(cmd: str, out: set[str], local: set[str]) -> None:
 
 def _is_ssh_segment(seg: str) -> bool:
     try:
-        toks = shlex.split(seg, posix=True)
+        toks = split_words(seg)
     except ValueError:
         return False
     i = 0
@@ -3574,9 +3607,11 @@ def zombie_taskkill(cmd: str) -> dict[str, str] | None:
 
 
 def main() -> None:
+    global POWERSHELL_TOOL
     event = read_event()
     if event.get("tool_name") not in {"Bash", "PowerShell"}:
         allow()
+    POWERSHELL_TOOL = event.get("tool_name") == "PowerShell"
     cmd = bash_command(event.get("tool_input", {}))
     if not cmd:
         allow()
