@@ -2864,7 +2864,7 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
 # Rejected 2026-12-18 after two reviews: naming a container by a part of its name (alpha -> alpha2). Every
 # blocklist of data stores and generic words leaked (mssql-prod, "кроме alpha", words from the sentence);
 # containers are named exactly, in her words or in the «Удаление» block she answered.
-PASTED_OR_FENCED = re.compile(r"<pasted_content\b.*?(?:</pasted_content\s*>|\Z)|```.*?(?:```|\Z)",
+PASTED_OR_FENCED = re.compile(r"<pasted_content\b.*?(?:</pasted_content\b[^>\n]*>|\Z)|```.*?(?:```|\Z)",
                               re.IGNORECASE | re.DOTALL)
 OWNER_DELETE_PASTE = re.compile(r"\s*удали[ \t]*\n", re.IGNORECASE)
 
