@@ -346,6 +346,10 @@ _CFG = _local_config()
 WORKSHOP_VM_SSH_TARGET = str(_CFG.get("ephemeral_docker_ssh_target") or "")
 SSH_WRAPPER_SCRIPTS = frozenset(
     c for c in (_CFG.get("ssh_wrapper_scripts") or []) if isinstance(c, str) and c.strip("/\\"))
+# Owner 2026-12-18 («поправь хук, разреши docker rm и rmi»): our persistent ssh multiplexer runs
+# `python <mux> run <alias> -- '<cmd>'`; that form is ssh for every rule here. Paths by suffix, local config.
+SSH_MUX_SCRIPTS = frozenset(
+    c for c in (_CFG.get("ssh_mux_scripts") or []) if isinstance(c, str) and c.strip("/\\"))
 WORKSHOP_VM_APPROVED_DOCKER_CONTAINERS = frozenset(
     c for c in (_CFG.get("ephemeral_docker_containers") or []) if isinstance(c, str) and c)
 
@@ -551,7 +555,34 @@ def _probe_cmd(toks: list[str], i: int) -> str | None:
     if (word in {"python", "python3", "py"} and len(toks) == i + 4 and toks[i + 2] == "--cmd"
             and any(script.endswith(s.replace("\\", "/").lower()) for s in SSH_WRAPPER_SCRIPTS)):
         return toks[i + 3]
+    mux = _mux_parts(toks, i)
+    if mux is not None:
+        return mux[1]
     return None
+
+
+MUX_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+
+
+def _mux_parts(toks: list[str], i: int) -> tuple[str, str] | None:
+    """(alias, remote command) for `python <mux> run <alias> -- <cmd> [2>&1]`, else None. `--script FILE`
+    hides the command, so it is not this form (a delete in it stays unreadable)."""
+    word = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") if i < len(toks) else ""
+    script = toks[i + 1].replace("\\", "/").lower() if i + 1 < len(toks) else ""
+    if (word in {"python", "python3", "py"} and len(toks) >= i + 6 and toks[i + 6:] in ([], ["2>&1"])
+            and toks[i + 2] == "run" and MUX_ALIAS.fullmatch(toks[i + 3]) and toks[i + 4] == "--"
+            and any(script.endswith(s.replace("\\", "/").lower()) for s in SSH_MUX_SCRIPTS)):
+        return toks[i + 3], toks[i + 5]
+    return None
+
+
+def mux_plain(segment: str) -> bool:
+    """The segment is exactly `python <mux> run <alias> -- '<cmd>'`: no wrappers, env or options before it."""
+    try:
+        toks = shlex.split(segment, posix=True)
+    except ValueError:
+        return False
+    return bool(toks) and _mux_parts(toks, 0) is not None
 
 
 PS_SPACED_PATH = re.compile(r"[A-Za-z]:[\\/][^;|&`$()<>'\"\n]* [^;|&`$()<>'\"\n]*")
@@ -2317,7 +2348,7 @@ def _only_segments(cmd: str, allowed: re.Pattern, companions: re.Pattern | None 
         if remote:
             # review 2026-10-12: ssh options can run a local command (ProxyCommand, -F config with
             # Match exec, quote-split keywords), so for every owner-approved rule only a bare `ssh host '...'`
-            if not SSH_PLAIN.fullmatch(seg):
+            if not (SSH_PLAIN.fullmatch(seg) or mux_plain(seg)):
                 return False
             if not _only_segments(remote, allowed, companions):
                 if any_match(remote, DESTRUCTIVE_INTENT) or delete_targets(remote) is not None:
@@ -2729,6 +2760,9 @@ def _ssh_host(cmd: str) -> str | None:
         toks = shlex.split(cmd.strip(), posix=True)
     except ValueError:
         return None
+    mux = _mux_parts(toks, 0) if toks else None
+    if mux is not None:
+        return mux[0]
     return toks[1] if len(toks) == 3 and toks[0] == "ssh" and not toks[1].startswith("-") else None
 
 
@@ -2771,6 +2805,21 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
     return out or None
 
 
+CONTAINER_MENTION = re.compile(r"контейнер|\bcontainers?\b", re.IGNORECASE)
+
+
+def _container_stem_named(prompt: str, name: str) -> bool:
+    """Owner 2026-12-18 («удали остановленные контейнеры alpha и beta», names generic here): in her own words about
+    containers a Latin word of 4+ letters names every container with a name part equal to it, trailing digits
+    aside (alpha -> alpha2, beta -> app-llm-beta35-v4). Containers only: without -f docker refuses a
+    running one, and a stopped container's layer is rebuildable from its image."""
+    if not CONTAINER_MENTION.search(prompt):
+        return False
+    words = {w.lower() for w in re.findall(r"(?<![\w.\-/])[A-Za-z]{4,}(?![\w.\-/])", prompt)}
+    parts = {re.sub(r"\d+$", "", p).lower() for p in re.split(r"[-_.]", name)}
+    return bool(words & parts)
+
+
 def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, answer: str,
                         event: dict) -> tuple[bool, str]:
     names = [n for _, n in targets]
@@ -2791,7 +2840,8 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
         return False, "the latest request does not ask to remove docker objects"
     # a volume may be listed by its folder, /var/lib/docker/volumes/<name>
     unnamed = [n for k, n in targets if not _named(source, n) and not (
-        k == "volume" and re.search(r"/volumes/" + re.escape(n) + r"(?![\w.\-/])", source))]
+        k == "volume" and re.search(r"/volumes/" + re.escape(n) + r"(?![\w.\-/])", source)) and not (
+        k == "container" and own and _container_stem_named(prompt, n))]
     if unnamed:
         return False, f"docker objects not named in the request or the «Удаление» block: {', '.join(unnamed)}"
     host = _ssh_host(cmd)
