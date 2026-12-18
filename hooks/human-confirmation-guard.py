@@ -2866,6 +2866,7 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
 # containers are named exactly, in her words or in the «Удаление» block she answered.
 PASTED_OR_FENCED = re.compile(r"<pasted_content\b.*?(?:</pasted_content\s*>|\Z)|```.*?(?:```|\Z)",
                               re.IGNORECASE | re.DOTALL)
+OWNER_DELETE_PASTE = re.compile(r"\s*удали[ \t]*\n", re.IGNORECASE)
 
 
 def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, answer: str,
@@ -2883,7 +2884,10 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
         return False, "the request negates, hesitates or asks a question"
     elif DELETE_INTENT.search(prompt) or IMAGE_INTENT.search(prompt):
         # review 2026-12-18: a name only inside a pasted listing or a fenced block is not her naming it
-        source, own = PASTED_OR_FENCED.sub(" ", prompt), True
+        # ...except the «удали» block she copies from my answer and sends: its first line is «удали» (rule
+        # deletion-confirm-and-verify, «Формат предложения»); the app delivers it as a paste
+        source, own = PASTED_OR_FENCED.sub(
+            lambda m: m.group(0) if OWNER_DELETE_PASTE.match(PASTED_TAG.sub("", m.group(0))) else " ", prompt), True
     else:
         return False, "the latest request does not ask to remove docker objects"
     # a volume may be listed by its folder, /var/lib/docker/volumes/<name>
