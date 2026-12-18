@@ -134,6 +134,12 @@ class EndToEnd(Base):
         self.assertFalse(self.go(f"python '{MUX}' run host1 -- 'sudo docker rm {CONTAINERS}'",
                                  f"удали контейнеры {CONTAINERS}"))                   # quoted script word
         self.assertFalse(self.go(mux("sudo docker rmi golang:1.25"), "поправь хук"))   # no image request
+        one = mux("sudo docker rm alpha2")
+        self.assertFalse(self.go(one, "удали остановленные контейнеры\n<pasted_content id=1>\nalpha2 Exited\n"
+                                      "</pasted_content>"))                            # name only in a paste
+        self.assertFalse(self.go(one, "удали остановленные контейнеры\n<pasted_content id=1>\nalpha2 Exited"))
+        self.assertFalse(self.go(one, "удали остановленные контейнеры\n```\nalpha2 Exited\n```"))  # fenced
+        self.assertTrue(self.go(one, "удали контейнер `alpha2`"))                     # inline code is her naming
 
 
 if __name__ == "__main__":

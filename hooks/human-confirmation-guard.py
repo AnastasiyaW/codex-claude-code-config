@@ -2839,6 +2839,10 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
 # Rejected 2026-12-18 after two reviews: naming a container by a part of its name (alpha -> alpha2). Every
 # blocklist of data stores and generic words leaked (mssql-prod, "кроме alpha", words from the sentence);
 # containers are named exactly, in her words or in the «Удаление» block she answered.
+PASTED_OR_FENCED = re.compile(r"<pasted_content\b.*?(?:</pasted_content\s*>|\Z)|```.*?(?:```|\Z)",
+                              re.IGNORECASE | re.DOTALL)
+
+
 def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, answer: str,
                         event: dict) -> tuple[bool, str]:
     names = [n for _, n in targets]
@@ -2854,7 +2858,8 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
     elif NOT_A_GO.search(words):
         return False, "the request negates, hesitates or asks a question"
     elif DELETE_INTENT.search(prompt) or IMAGE_INTENT.search(prompt):
-        source, own = prompt, True
+        # review 2026-12-18: a name only inside a pasted listing or a fenced block is not her naming it
+        source, own = PASTED_OR_FENCED.sub(" ", prompt), True
     else:
         return False, "the latest request does not ask to remove docker objects"
     # a volume may be listed by its folder, /var/lib/docker/volumes/<name>
