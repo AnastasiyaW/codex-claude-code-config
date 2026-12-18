@@ -61,5 +61,44 @@ class DeleteBlock(unittest.TestCase):
         self.assertFalse(self.ok(ssh(A), "нет", ANSWER))                               # not a yes
 
 
+# Owner 2026-12-18: the proposal is a copy-ready block that starts with «удали»; she copies and sends it.
+COPY_ANSWER = f"Список готов.\n\n{FENCE}\nудали\n{A}\n{B}\n{FENCE}\n"
+
+
+class CopyReadyBlock(DeleteBlock):
+    def test_block_is_parsed(self) -> None:
+        self.assertEqual(hcg.delete_block(COPY_ANSWER).split(), [A, B])
+        self.assertIsNone(hcg.delete_block(f"удали\n{A}\n"))                          # no fence: not a block
+        later = ANSWER + "\n" + f"{FENCE}\nудали\n{A}\n{FENCE}\n"
+        self.assertEqual(hcg.delete_block(later).split(), [A])                         # the last block wins
+
+    def test_pasted_block_approves_its_paths(self) -> None:
+        self.assertTrue(self.ok(ssh(A, B), f"удали\n{A}\n{B}", COPY_ANSWER))
+        self.assertTrue(self.ok(ssh(A, B), f"удали\n{A}\n{B}", ""))                    # her words alone suffice
+
+    def test_bare_yes_to_the_block(self) -> None:
+        self.assertTrue(self.ok(ssh(A, B), "да", COPY_ANSWER))
+
+    def test_still_refused(self) -> None:
+        self.assertFalse(self.ok(ssh(A, B), f"удали\n{A}", COPY_ANSWER))               # B not pasted
+        self.assertFalse(self.ok(ssh(A, r"E:\VMs\keep-me"), "да", COPY_ANSWER))       # unlisted extra
+        self.assertFalse(self.ok(ssh(A), f"не удаляй\n{A}", COPY_ANSWER))             # negation
+
+    def test_closer_is_not_an_opener(self) -> None:
+        # review PR 132: the closing fence of an example must not open a block for the prose after it
+        keep = r"E:\VMs\keep-me"
+        trick = f"Пример:\n{FENCE}\nls\n{FENCE}\nудали\n{keep}\n{FENCE}\n"
+        self.assertIsNone(hcg.delete_block(trick))
+        # a bare yes to it still passes through the older full-path-in-answer rule (same on origin/main);
+        # what this guards is that no block, and so no block-only widening, is read from it
+        lead = f"{FENCE}\n**Удаление**\n{FENCE}\n{keep}\n{FENCE}\n"
+        self.assertIsNone(hcg.delete_block(lead))
+        self.assertIsNone(hcg.delete_block(f"{FENCE}\nудали\n{A}\n"))                 # unterminated
+
+    def test_crlf(self) -> None:
+        self.assertEqual(hcg.delete_block(COPY_ANSWER.replace("\n", "\r\n")).split(), [A, B])
+        self.assertEqual(hcg.delete_block(ANSWER.replace("\n", "\r\n")).split(), [A, B])
+
+
 if __name__ == "__main__":
     unittest.main()
