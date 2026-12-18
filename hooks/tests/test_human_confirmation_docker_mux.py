@@ -141,6 +141,18 @@ class EndToEnd(Base):
         self.assertFalse(self.go(one, "удали остановленные контейнеры\n```\nalpha2 Exited\n```"))  # fenced
         self.assertTrue(self.go(one, "удали контейнер `alpha2`"))                     # inline code is her naming
 
+    def test_her_sent_delete_block_names_objects(self) -> None:
+        # owner 2026-12-18: she sent my «удали» block; the app delivered it as a paste and it was refused
+        block = "<pasted_content id=7>\nудали\nalpha2\napp-llm-beta35\ngolang:1.25\n</pasted_content id=7>"
+        self.assertTrue(self.go(mux("sudo docker rm alpha2 app-llm-beta35"), block))
+        self.assertTrue(self.go(mux("sudo docker rmi golang:1.25"), block))
+        self.assertFalse(self.go(mux("sudo docker rm alpha2 gamma"), block))           # gamma not in the block
+        listing = "удали остановленные\n<pasted_content id=8>\nalpha2 Exited\nудали\n</pasted_content>"
+        self.assertFalse(self.go(mux("sudo docker rm alpha2"), listing))              # «удали» not first line
+        # the app's closing tag carries the id; prose after it stays hers, a listing paste after it is still cut
+        two = (block + "\nи ещё\n<pasted_content id=\"9\">\nNAMES\ngamma\n</pasted_content id=\"9\">")
+        self.assertFalse(self.go(mux("sudo docker rm alpha2 gamma"), two))
+
 
 if __name__ == "__main__":
     unittest.main()
