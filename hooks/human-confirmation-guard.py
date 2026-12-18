@@ -353,9 +353,16 @@ def _abs_script(p: str) -> str:
     return os.path.normcase(os.path.normpath(os.path.expanduser(p.replace("\\", "/"))))
 
 
+def _real_script(p: str) -> str | None:
+    try:
+        return os.path.normcase(str(Path(_abs_script(p)).resolve(strict=True)))
+    except (OSError, RuntimeError):
+        return None
+
+
 SSH_MUX_SCRIPTS = frozenset(
-    _abs_script(c) for c in (_CFG.get("ssh_mux_scripts") or [])
-    if isinstance(c, str) and os.path.isabs(os.path.expanduser(c)))
+    r for c in (_CFG.get("ssh_mux_scripts") or [])
+    if isinstance(c, str) and os.path.isabs(os.path.expanduser(c)) and (r := _real_script(c)))
 WORKSHOP_VM_APPROVED_DOCKER_CONTAINERS = frozenset(
     c for c in (_CFG.get("ephemeral_docker_containers") or []) if isinstance(c, str) and c)
 
@@ -582,13 +589,30 @@ def _mux_parts(toks: list[str], i: int) -> tuple[str, str] | None:
     return None
 
 
+def _mux_script_trusted(tok: str, segment: str) -> bool:
+    """The script the shell will really run is the configured file (review 2026-12-18): no `..`; `~` only when
+    unquoted in the raw text (a quoted `~` is a folder named `~` in the cwd); the real file must exist and equal
+    its lexical path (no link swapped in)."""
+    if ".." in re.split(r"[\\/]", tok):
+        return False
+    if tok.startswith("~") and not re.search(r"(?:^|\s)" + re.escape(tok) + r"(?=\s)", segment):
+        return False
+    lexical = _abs_script(tok)   # a relative path stays relative here, so it never equals the real path
+    try:
+        real = os.path.normcase(str(Path(lexical).resolve(strict=True)))
+    except (OSError, RuntimeError):
+        return False
+    return real == lexical and real in SSH_MUX_SCRIPTS
+
+
 def mux_plain(segment: str) -> bool:
-    """The segment is exactly `python <mux> run <alias> -- '<cmd>'`: no wrappers, env or options before it."""
+    """The segment is exactly `python <mux> run <alias> -- '<cmd>'`: no wrappers, env or options before it,
+    and the mux script is the trusted file itself."""
     try:
         toks = shlex.split(segment, posix=True)
     except ValueError:
         return False
-    return bool(toks) and _mux_parts(toks, 0) is not None
+    return bool(toks) and _mux_parts(toks, 0) is not None and _mux_script_trusted(toks[1], segment)
 
 
 PS_SPACED_PATH = re.compile(r"[A-Za-z]:[\\/][^;|&`$()<>'\"\n]* [^;|&`$()<>'\"\n]*")
@@ -2812,6 +2836,13 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
 
 
 CONTAINER_MENTION = re.compile(r"контейнер|\bcontainers?\b", re.IGNORECASE)
+# words that describe containers rather than name one
+STEM_GENERIC = frozenset({"docker", "container", "containers", "image", "images", "volume", "volumes", "these",
+                          "those", "this", "that", "them", "stopped", "exited", "running", "old", "test", "tests",
+                          "prod", "production", "stage", "staging", "main", "server", "please", "delete", "remove"})
+# data-store engines that may sit in a container's own layer: never matched by a part of the name
+DOCKER_DATA_IMAGE_WORD = re.compile(r"sqlite|clickhouse|elastic|opensearch|cassandra|influx|etcd|vault|qdrant|"
+                                    r"milvus|weaviate|neo4j|couch|rabbit|kafka|nats|zookeeper", re.IGNORECASE)
 
 
 def _container_stem_named(prompt: str, name: str) -> bool:
@@ -2819,9 +2850,13 @@ def _container_stem_named(prompt: str, name: str) -> bool:
     containers a Latin word of 4+ letters names every container with a name part equal to it, trailing digits
     aside (alpha -> alpha2, beta -> app-llm-beta35-v4). Containers only: without -f docker refuses a
     running one, and a stopped container's layer is rebuildable from its image."""
-    if not CONTAINER_MENTION.search(prompt):
+    # review 2026-12-18 (HOLD): only her own prose counts (a pasted `docker ps` listing or a code block is not
+    # her naming), generic words name nothing, and a container that looks like a data store needs its exact name
+    own = re.sub(r"<pasted_content\b.*?</pasted_content\s*>|```.*?```|`[^`\n]*`", " ", prompt,
+                 flags=re.IGNORECASE | re.DOTALL)
+    if not CONTAINER_MENTION.search(own) or DOCKER_DATA_VOLUME.search(name) or DOCKER_DATA_IMAGE_WORD.search(name):
         return False
-    words = {w.lower() for w in re.findall(r"(?<![\w.\-/])[A-Za-z]{4,}(?![\w.\-/])", prompt)}
+    words = {w.lower() for w in re.findall(r"(?<![\w.\-/])[A-Za-z]{4,}(?![\w.\-/])", own)} - STEM_GENERIC
     parts = {re.sub(r"\d+$", "", p).lower() for p in re.split(r"[-_.]", name)}
     return bool(words & parts)
 
