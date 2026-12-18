@@ -595,7 +595,8 @@ def _mux_script_trusted(tok: str, segment: str) -> bool:
     its lexical path (no link swapped in)."""
     if ".." in re.split(r"[\\/]", tok):
         return False
-    if tok.startswith("~") and not re.search(r"(?:^|\s)" + re.escape(tok) + r"(?=\s)", segment):
+    raw = segment.split()
+    if len(raw) < 2 or raw[1] != tok:   # the raw second word is the token itself: no quotes, no escapes
         return False
     lexical = _abs_script(tok)   # a relative path stays relative here, so it never equals the real path
     try:
@@ -2835,32 +2836,9 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
     return out or None
 
 
-CONTAINER_MENTION = re.compile(r"контейнер|\bcontainers?\b", re.IGNORECASE)
-# words that describe containers rather than name one
-STEM_GENERIC = frozenset({"docker", "container", "containers", "image", "images", "volume", "volumes", "these",
-                          "those", "this", "that", "them", "stopped", "exited", "running", "old", "test", "tests",
-                          "prod", "production", "stage", "staging", "main", "server", "please", "delete", "remove"})
-# data-store engines that may sit in a container's own layer: never matched by a part of the name
-DOCKER_DATA_IMAGE_WORD = re.compile(r"sqlite|clickhouse|elastic|opensearch|cassandra|influx|etcd|vault|qdrant|"
-                                    r"milvus|weaviate|neo4j|couch|rabbit|kafka|nats|zookeeper", re.IGNORECASE)
-
-
-def _container_stem_named(prompt: str, name: str) -> bool:
-    """Owner 2026-12-18 («удали остановленные контейнеры alpha и beta», names generic here): in her own words about
-    containers a Latin word of 4+ letters names every container with a name part equal to it, trailing digits
-    aside (alpha -> alpha2, beta -> app-llm-beta35-v4). Containers only: without -f docker refuses a
-    running one, and a stopped container's layer is rebuildable from its image."""
-    # review 2026-12-18 (HOLD): only her own prose counts (a pasted `docker ps` listing or a code block is not
-    # her naming), generic words name nothing, and a container that looks like a data store needs its exact name
-    own = re.sub(r"<pasted_content\b.*?</pasted_content\s*>|```.*?```|`[^`\n]*`", " ", prompt,
-                 flags=re.IGNORECASE | re.DOTALL)
-    if not CONTAINER_MENTION.search(own) or DOCKER_DATA_VOLUME.search(name) or DOCKER_DATA_IMAGE_WORD.search(name):
-        return False
-    words = {w.lower() for w in re.findall(r"(?<![\w.\-/])[A-Za-z]{4,}(?![\w.\-/])", own)} - STEM_GENERIC
-    parts = {re.sub(r"\d+$", "", p).lower() for p in re.split(r"[-_.]", name)}
-    return bool(words & parts)
-
-
+# Rejected 2026-12-18 after two reviews: naming a container by a part of its name (alpha -> alpha2). Every
+# blocklist of data stores and generic words leaked (mssql-prod, "кроме alpha", words from the sentence);
+# containers are named exactly, in her words or in the «Удаление» block she answered.
 def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, answer: str,
                         event: dict) -> tuple[bool, str]:
     names = [n for _, n in targets]
@@ -2881,8 +2859,7 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
         return False, "the latest request does not ask to remove docker objects"
     # a volume may be listed by its folder, /var/lib/docker/volumes/<name>
     unnamed = [n for k, n in targets if not _named(source, n) and not (
-        k == "volume" and re.search(r"/volumes/" + re.escape(n) + r"(?![\w.\-/])", source)) and not (
-        k == "container" and own and _container_stem_named(prompt, n))]
+        k == "volume" and re.search(r"/volumes/" + re.escape(n) + r"(?![\w.\-/])", source))]
     if unnamed:
         return False, f"docker objects not named in the request or the «Удаление» block: {', '.join(unnamed)}"
     host = _ssh_host(cmd)
