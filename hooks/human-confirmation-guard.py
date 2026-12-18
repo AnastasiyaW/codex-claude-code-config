@@ -346,6 +346,23 @@ _CFG = _local_config()
 WORKSHOP_VM_SSH_TARGET = str(_CFG.get("ephemeral_docker_ssh_target") or "")
 SSH_WRAPPER_SCRIPTS = frozenset(
     c for c in (_CFG.get("ssh_wrapper_scripts") or []) if isinstance(c, str) and c.strip("/\\"))
+# Owner 2026-12-18 («поправь хук, разреши docker rm и rmi»): our persistent ssh multiplexer runs
+# `python <mux> run <alias> -- '<cmd>'`; that form is ssh for every rule here. Exact absolute paths (`~` allowed)
+# from the local config: a suffix match would trust any look-alike copy, e.g. /tmp/x/<same suffix> (review 2026-12-18).
+def _abs_script(p: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.expanduser(p.replace("\\", "/"))))
+
+
+def _real_script(p: str) -> str | None:
+    try:
+        return os.path.normcase(str(Path(_abs_script(p)).resolve(strict=True)))
+    except (OSError, RuntimeError):
+        return None
+
+
+SSH_MUX_SCRIPTS = frozenset(
+    r for c in (_CFG.get("ssh_mux_scripts") or [])
+    if isinstance(c, str) and os.path.isabs(os.path.expanduser(c)) and (r := _real_script(c)))
 WORKSHOP_VM_APPROVED_DOCKER_CONTAINERS = frozenset(
     c for c in (_CFG.get("ephemeral_docker_containers") or []) if isinstance(c, str) and c)
 
@@ -551,7 +568,52 @@ def _probe_cmd(toks: list[str], i: int) -> str | None:
     if (word in {"python", "python3", "py"} and len(toks) == i + 4 and toks[i + 2] == "--cmd"
             and any(script.endswith(s.replace("\\", "/").lower()) for s in SSH_WRAPPER_SCRIPTS)):
         return toks[i + 3]
+    mux = _mux_parts(toks, i)
+    if mux is not None:
+        return mux[1]
     return None
+
+
+MUX_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+
+
+def _mux_parts(toks: list[str], i: int) -> tuple[str, str] | None:
+    """(alias, remote command) for `python <mux> run <alias> -- <cmd> [2>&1]`, else None. `--script FILE`
+    hides the command, so it is not this form (a delete in it stays unreadable)."""
+    word = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") if i < len(toks) else ""
+    script = _abs_script(toks[i + 1]) if i + 1 < len(toks) else ""
+    if (word in {"python", "python3", "py"} and len(toks) >= i + 6 and toks[i + 6:] in ([], ["2>&1"])
+            and toks[i + 2] == "run" and MUX_ALIAS.fullmatch(toks[i + 3]) and toks[i + 4] == "--"
+            and script in SSH_MUX_SCRIPTS):
+        return toks[i + 3], toks[i + 5]
+    return None
+
+
+def _mux_script_trusted(tok: str, segment: str) -> bool:
+    """The script the shell will really run is the configured file (review 2026-12-18): no `..`; `~` only when
+    unquoted in the raw text (a quoted `~` is a folder named `~` in the cwd); the real file must exist and equal
+    its lexical path (no link swapped in)."""
+    if ".." in re.split(r"[\\/]", tok):
+        return False
+    raw = segment.split()
+    if len(raw) < 2 or raw[1] != tok:   # the raw second word is the token itself: no quotes, no escapes
+        return False
+    lexical = _abs_script(tok)   # a relative path stays relative here, so it never equals the real path
+    try:
+        real = os.path.normcase(str(Path(lexical).resolve(strict=True)))
+    except (OSError, RuntimeError):
+        return False
+    return real == lexical and real in SSH_MUX_SCRIPTS
+
+
+def mux_plain(segment: str) -> bool:
+    """The segment is exactly `python <mux> run <alias> -- '<cmd>'`: no wrappers, env or options before it,
+    and the mux script is the trusted file itself."""
+    try:
+        toks = shlex.split(segment, posix=True)
+    except ValueError:
+        return False
+    return bool(toks) and _mux_parts(toks, 0) is not None and _mux_script_trusted(toks[1], segment)
 
 
 PS_SPACED_PATH = re.compile(r"[A-Za-z]:[\\/][^;|&`$()<>'\"\n]* [^;|&`$()<>'\"\n]*")
@@ -2345,7 +2407,7 @@ def _only_segments(cmd: str, allowed: re.Pattern, companions: re.Pattern | None 
         if remote:
             # review 2026-10-12: ssh options can run a local command (ProxyCommand, -F config with
             # Match exec, quote-split keywords), so for every owner-approved rule only a bare `ssh host '...'`
-            if not SSH_PLAIN.fullmatch(seg):
+            if not (SSH_PLAIN.fullmatch(seg) or mux_plain(seg)):
                 return False
             if not _only_segments(remote, allowed, companions):
                 if any_match(remote, DESTRUCTIVE_INTENT) or delete_targets(remote) is not None:
@@ -2754,6 +2816,9 @@ def _ssh_host(cmd: str) -> str | None:
         toks = shlex.split(cmd.strip(), posix=True)
     except ValueError:
         return None
+    mux = _mux_parts(toks, 0) if toks else None
+    if mux is not None:
+        return mux[0]
     return toks[1] if len(toks) == 3 and toks[0] == "ssh" and not toks[1].startswith("-") else None
 
 
@@ -2796,6 +2861,13 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
     return out or None
 
 
+# Rejected 2026-12-18 after two reviews: naming a container by a part of its name (alpha -> alpha2). Every
+# blocklist of data stores and generic words leaked (mssql-prod, "кроме alpha", words from the sentence);
+# containers are named exactly, in her words or in the «Удаление» block she answered.
+PASTED_OR_FENCED = re.compile(r"<pasted_content\b.*?(?:</pasted_content\s*>|\Z)|```.*?(?:```|\Z)",
+                              re.IGNORECASE | re.DOTALL)
+
+
 def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, answer: str,
                         event: dict) -> tuple[bool, str]:
     names = [n for _, n in targets]
@@ -2810,7 +2882,8 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
     elif NOT_A_GO.search(words):
         return False, "the request negates, hesitates or asks a question"
     elif DELETE_INTENT.search(prompt) or IMAGE_INTENT.search(prompt):
-        source, own = prompt, True
+        # review 2026-12-18: a name only inside a pasted listing or a fenced block is not her naming it
+        source, own = PASTED_OR_FENCED.sub(" ", prompt), True
     else:
         return False, "the latest request does not ask to remove docker objects"
     # a volume may be listed by its folder, /var/lib/docker/volumes/<name>
