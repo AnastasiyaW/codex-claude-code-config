@@ -137,7 +137,10 @@ class BackslashPath(Base):
         self.assertEqual(hcg.remote_command('ssh host1 "echo hi`nrm -rf /data/x"'), hcg.UNPARSED)
         self.assertEqual(hcg.remote_command(mux("docker rm a`nrm -rf /x", script=self.BS).replace("'", '"')),
                          hcg.UNPARSED)
-        self.assertEqual(hcg.remote_command("ssh host1 'echo `n'"), "echo `n")          # literal in single quotes
+        self.assertEqual(hcg.remote_command("ssh host1 'echo `n'"), hcg.UNPARSED)       # any backtick
+        bypass = "ssh host1 \"echo \\'`nrm -rf /data/x; echo \\'\""                      # review round 2
+        self.assertEqual(hcg.remote_command(bypass), hcg.UNPARSED)
+        self.assertEqual(hcg.decide(bypass)[0], False)
         self.ps(False)
         self.assertNotEqual(hcg.remote_command('ssh host1 "echo hi`nx"'), hcg.UNPARSED)  # bash: not this rule
 

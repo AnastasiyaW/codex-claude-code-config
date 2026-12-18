@@ -659,11 +659,12 @@ def _cmd_c_body(segment: str) -> str | None:
 
 
 def remote_command(segment: str) -> str | None:
-    """_remote_command, UNPARSED under PowerShell when a backtick sits outside single quotes: there `n, `0 ...
-    become real characters (a newline starts a second remote command) that the POSIX parse never sees
-    (review of #134)."""
+    """_remote_command, UNPARSED under PowerShell when the segment has any backtick: there `n, `0 ... become
+    real characters (a newline starts a second remote command) that the POSIX parse never sees. Any backtick,
+    not only outside single quotes: quote pairing without PowerShell's rules was bypassed by `"echo \\'`n..."`
+    (review of #134, round 2)."""
     remote = _remote_command(segment)
-    if remote is not None and POWERSHELL_TOOL and "`" in re.sub(r"'[^']*'", "", segment):
+    if remote is not None and POWERSHELL_TOOL and "`" in segment:
         return UNPARSED
     return remote
 
