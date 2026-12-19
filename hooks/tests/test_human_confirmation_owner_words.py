@@ -107,6 +107,13 @@ class OwnerWords(unittest.TestCase):
                                ("/srv/a/b/model.bin", "удали /srv/a/b/model.bin\nн\u0301е удаляй"),
                                ("/srv/a/b/model.bin", "удали /srv/a/b/model.bin\n\u2060keep")):
             self.assertFalse(self.ok(f"rm {target}", prompt), prompt)
+        # security review of bc85039: the folding is for refusal words only; a path with a combining mark in her
+        # text does not name the path without it
+        for target, prompt in (("/srv/a/b/q/y.bin", "удали /srv/a/b/q\u0301/y.bin"),
+                               ("/srv/a/b/cafe/y.bin", "удали /srv/a/b/cafe\u0301/y.bin"),
+                               ("/srv/a/b/ab/y.bin", "удали /srv/a/b/a\u200bb/y.bin")):
+            self.assertFalse(self.ok(f"rm {target}", prompt), prompt)
+        self.assertTrue(self.ok("rm /srv/a/b/caf\u00e9/y.bin", "удали /srv/a/b/cafe\u0301/y.bin"))  # same name, NFC
         # quoted and back-quoted paths, a path followed by a comma
         for prompt in (f"удали '{KEEP}'", f"удали `{KEEP}`", f'удали "{KEEP}"', f"удали {KEEP}, спасибо"):
             self.assertTrue(self.ok(RM_KEEP, prompt), prompt)

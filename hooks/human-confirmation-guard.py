@@ -954,6 +954,7 @@ class _OwnWords:
         self.rx = rx
 
     def search(self, text: str):
+        text = _plain_letters(text)
         for token in PATH_TOKEN.findall(text):
             hit = PATH_NEGATION.search(token)
             if hit:
@@ -1994,13 +1995,15 @@ FULLWIDTH_ASCII = {c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}
 
 def _human_text(e) -> str | None:
     text = _human_text_raw(e)
-    return _plain_letters(text.translate(FULLWIDTH_ASCII)) if text is not None else None
+    return unicodedata.normalize("NFC", text.translate(FULLWIDTH_ASCII)) if text is not None else None
 
 
 def _plain_letters(text: str) -> str:
-    """Third review PR 136: «не\u200bудаляй» and a combining mark inside «не» hid a negation. Her text is read
-    NFC-composed, a format character (zero-width, bidi) as a space (it separates words to the eye) and without
-    leftover combining marks."""
+    """Third review PR 136: «не\u200bудаляй» and a combining mark inside «не» hid a negation. For the refusal
+    word checks only (_OwnWords) her text is read NFC-composed, a format character (zero-width, bidi) as a
+    space (it separates words to the eye) and without leftover combining marks. Paths and names are matched
+    against her text without this folding (security review of bc85039: `cafe` + U+0301 folded to `cafe` would
+    have named another path)."""
     text = unicodedata.normalize("NFC", text)
     return "".join(" " if unicodedata.category(c) == "Cf" else c for c in text if unicodedata.category(c) != "Mn")
 
