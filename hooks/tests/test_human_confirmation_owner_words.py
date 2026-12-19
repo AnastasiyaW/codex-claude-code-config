@@ -78,6 +78,20 @@ class OwnerWords(unittest.TestCase):
         self.assertFalse(self.ok(RM_MODEL, f"удали C:\\x\\y? {MODEL}"))
         self.assertFalse(self.ok(RM_MODEL, f"удали {MODEL} или keep/delete"))
 
+    def test_negation_glued_to_a_path_still_refuses(self) -> None:
+        # review PR 136: punctuation is not a path character, so a negation glued after it stays her words
+        for tail in (",не трогай /srv/a/b/other", "—нет", ";не удаляй", "（не удаляй）", ";keep", "(keep)",
+                     "!нет", "«не трогай»", "…нет", ",no", "|нет", "&keep", "$нет", "`не удаляй`"):
+            self.assertFalse(self.ok(RM_MODEL, f"удали {MODEL}{tail}"), tail)
+            self.assertIsNotNone(hcg.NOT_A_GO.search(f"удали {MODEL}{tail}"), tail)
+        self.assertTrue(self.ok(RM_MODEL, f"удали {MODEL}"))
+
+    def test_her_own_html_comment_is_her_words(self) -> None:
+        self.assertFalse(self.ok(RM_MODEL, f"удали {MODEL} <!-- не трогай -->"))
+        self.assertFalse(self.ok(RM_MODEL, f"<!-- keep? -->\nудали {MODEL}"))
+        self.assertTrue(self.ok(RM_MODEL, f"<!-- reply 1 -->\n> Удалить {MODEL}?\n\nудали {MODEL}"))
+        self.assertTrue(self.ok(RM_MODEL, f"<!-- attach -->\nудали {MODEL}"))
+
     def test_path_tokens_are_removed_only_from_word_checks(self) -> None:
         self.assertIsNone(hcg.NOT_A_GO.search(f"удали\n{KEEP}\nD:\\x\\keep-me\n~/no/keep"))
         self.assertIsNotNone(hcg.NOT_A_GO.search(f"удали {KEEP}?"))

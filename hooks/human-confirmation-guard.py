@@ -930,9 +930,10 @@ def decide(cmd: str) -> tuple[bool, str | None]:
 # text widening scope, "remove X from file", crash-on-malformed transcript.
 # ---------------------------------------------------------------------------
 # Owner 2026-12-19 (her pasted «удали\n/…/input-fresh-keep» was read as «keep»): a word inside an
-# absolute path is part of a name, not her wording. One token, no spaces and no «?», so «удали /x?» still
-# asks and a path with spaces leaves its words in (fail closed); `и/или`, `keep/delete` are not paths.
-PATH_TOKEN = re.compile(r"(?<![\w.:/\\~-])(?:[A-Za-z]:[\\/]|~[\\/]|/)[^\s\"'`<>|?]*")
+# absolute path is part of a name, not her wording. One token of path characters only: no spaces, no «?»,
+# no `,;—()«»!`, so «удали /x?» still asks, «удали /x,не трогай /y» still refuses (review PR 136) and a path
+# with spaces or brackets leaves its words in (fail closed); `и/или`, `keep/delete` are not paths.
+PATH_TOKEN = re.compile(r"(?<![\w.:/\\~-])(?:[A-Za-z]:[\\/]|~[\\/]|/)[\w.\-+~@#%=/\\:]*")
 
 
 class _OwnWords:
@@ -2006,7 +2007,9 @@ def _without_reminder_blocks(content):
                                        and b["text"].lstrip().startswith("<system-reminder>"))]
 
 
-HOST_MARKUP = re.compile(r"<system-reminder>.*?</system-reminder>|<!--.*?-->", re.DOTALL)
+# review PR 136: only the host's own markers (`<!-- reply 1 -->`, `<!-- reply -->`, `<!-- attach -->`, counted in
+# transcripts 2026-12-19); a comment she types (`<!-- не трогай -->`) stays her words
+HOST_MARKUP = re.compile(r"<system-reminder>.*?</system-reminder>|<!--\s*(?:reply(?:\s+\d+)?|attach)\s*-->", re.DOTALL)
 
 
 def _split_reply(text: str) -> tuple[str, str]:
