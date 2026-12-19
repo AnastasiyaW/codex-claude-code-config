@@ -946,15 +946,31 @@ PATH_NEGATION = re.compile(r"(?<![а-яё])(?:не|нет|ни|нельзя|ос
                            re.IGNORECASE)
 
 
-class _OwnWords:
-    """A refusal word pattern judged on the text with absolute-path tokens removed; a Russian refusal word
-    inside a token still refuses."""
+class _Folded:
+    """A refusal, hesitation or question pattern. Every such pattern is one of these, so each check reads the
+    text folded by _plain_letters (security review of PR 136: «не\u200bперемещай» passed the checks that read
+    the raw text). Paths and names are never matched against the folded text."""
 
     def __init__(self, rx: re.Pattern) -> None:
         self.rx = rx
 
     def search(self, text: str):
-        text = _plain_letters(text)
+        # an invisible character read both as a space («не\u200bудаляй») and as nothing («от\u200bбой»)
+        for folded in (_plain_letters(text), _plain_letters(text, joined=True)):
+            hit = self._match(folded)
+            if hit:
+                return hit
+        return None
+
+    def _match(self, text: str):
+        return self.rx.search(text)
+
+
+class _OwnWords(_Folded):
+    """A refusal word pattern judged on the folded text with absolute-path tokens removed; a Russian refusal
+    word inside a token still refuses."""
+
+    def _match(self, text: str):
         for token in PATH_TOKEN.findall(text):
             hit = PATH_NEGATION.search(token)
             if hit:
@@ -980,8 +996,8 @@ RESTART_INTENT = re.compile(
     r"перезагружай(?:те)?|перезагрузить|перезагрузим|ребутни(?:те)?|ребутай(?:те)?)\b|"
     r"\breboot\b|\brestart\b", re.IGNORECASE)
 RESTART_MENTION = re.compile(r"перезапуск|перезапуст|перезагруз|ребут|reboot|restart", re.IGNORECASE)
-NOT_A_RESTART_GO = re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:перезап|перезагр|ребут)",
-                              re.IGNORECASE)
+NOT_A_RESTART_GO = _Folded(re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:перезап|перезагр|ребут)",
+                                      re.IGNORECASE))
 # The whole segment is a restart and nothing else: no rm, no power-off, no service stop beside it.
 RESTART_SEGMENT = re.compile(
     r"(?:sudo\s+(?:-\S+\s+)*)?(?:reboot|systemctl\s+reboot|shutdown\s+-r(?:\s+(?:now|\+\d+))?|"
@@ -1103,19 +1119,19 @@ NOT_A_DISABLE_GO = _OwnWords(re.compile(
 # («`… disable worker` — не нужно», «не стану», «вместо», «Вариант 1:», «можно `…`, но лучше»); applies to stop
 # proposals too. Third review: judged only on the clauses around the span, not the whole line
 # («Воркер не отвечает, останавливаю: `kill 4242`» is a proposal).
-PROPOSAL_NOT_GO = re.compile(r"\bне\b|\bвместо\b|\bвариант|\bили\b|\bно\b|\bлучше\b|\bошибоч|\binstead\b|\brather\b|"
+PROPOSAL_NOT_GO = _Folded(re.compile(r"\bне\b|\bвместо\b|\bвариант|\bили\b|\bно\b|\bлучше\b|\bошибоч|\binstead\b|\brather\b|"
                              r"\boption\b|\bor\b|\bbut\b|\bbetter\b|\balternatively\b|\botherwise\b|\bcould\b|"
                              r"\bwrong\b|\bincorrect\b|"
                              # fifth review: a past report, a question about the past, a rollback/reference line
                              r"\bзапускал|\bсделал|\bвыполнил|\bбыло\b|\bran\b|\bdid\b|\bdone\b|\bearlier\b|"
-                             r"\bwon'?t\b|\bnot\b", re.IGNORECASE)
+                             r"\bwon'?t\b|\bnot\b", re.IGNORECASE))
 # fifth review: a rollback or reference line anywhere on the line is documentation, not a proposal
-REFERENCE_LINE = re.compile(r"\brollback\b|\bоткат|\bсправк|\breference\b|\brunbook\b", re.IGNORECASE)
+REFERENCE_LINE = _Folded(re.compile(r"\brollback\b|\bоткат|\bсправк|\breference\b|\brunbook\b", re.IGNORECASE))
 # fifth review: a bare yes to a disable needs my proposal to state the removal, not ask about the command
 DISABLE_PROPOSAL_VERB = re.compile(r"\bубер|\bубра|\bотключ|\bвыключ|\bсниму|\bremov|\bdisabl", re.IGNORECASE)
 # an instruction for the owner to run it herself, or a statement about what a command does
-INSTRUCTION_LINE = re.compile(r"\bвыполни|\bзапусти|\bу\s+себя\b|\bсама\b|\byourself\b|\byou\s+can\s+run\b|"
-                              r"\brun\s+this\b|\bкоманда\b|\bthe\s+command\b", re.IGNORECASE)
+INSTRUCTION_LINE = _Folded(re.compile(r"\bвыполни|\bзапусти|\bу\s+себя\b|\bсама\b|\byourself\b|\byou\s+can\s+run\b|"
+                                      r"\brun\s+this\b|\bкоманда\b|\bthe\s+command\b", re.IGNORECASE))
 _CLAUSE_SPLIT = re.compile(r"[,.;:!?—–]|\s-\s")
 
 
@@ -1145,9 +1161,10 @@ _DIS_FROM = r"из\s+автозапуска"
 # the check does not enforce, and an alias equal to a unit name would name the unit outside the request
 _DIS_WHERE = r"(?:\s+на\s+(?:(?!(?:не|ни|кроме)\b)[\w-]+\s+){0,2}(?:сервере|машине|хосте|компьютере|виртуалке))?"
 # fourth review 2026-10-15: cancellations anywhere, numbered options and "could" voids a proposal or a request
-CANCEL_WORDS = re.compile(r"\bотбой\b|\bотмен|\bхотя\s+нет\b|\bстоп\b|\bне\s+дела|\bcancel|\babort\b|\bnever\s*mind\b",
-                          re.IGNORECASE)
-OPTION_LIST = re.compile(r"(?m)^\s*\d+[.)]\s|\s\d\)\s|\bpick\s+one\b|\bвыбира|\bкакой\b|\bwhich\b", re.IGNORECASE)
+CANCEL_WORDS = _Folded(re.compile(r"\bотбой\b|\bотмен|\bхотя\s+нет\b|\bстоп\b|\bне\s+дела|\bcancel|\babort\b|"
+                                  r"\bnever\s*mind\b", re.IGNORECASE))
+OPTION_LIST = _Folded(re.compile(r"(?m)^\s*\d+[.)]\s|\s\d\)\s|\bpick\s+one\b|\bвыбира|\bкакой\b|\bwhich\b",
+                                 re.IGNORECASE))
 
 
 def ssh_target_hosts(cmd: str) -> set[str]:
@@ -1231,14 +1248,14 @@ def proposed_disable_units(answer: str) -> set[str]:
         if m and m.group(1) == m.group(2):
             out.add(m.group(2))
     return out
-NOT_A_STOP_GO = re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:останав|остан|уб[иь]|приб|стоп|тормоз|"
+NOT_A_STOP_GO = _Folded(re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:останав|остан|уб[иь]|приб|стоп|тормоз|"
                            r"заверш|трог|taskkill|kill)|"
                            r"\bпочему\b|\bзачем\b|\bwhy\b|\bhow\b|"
                            # exclusions make the target list ambiguous (re-review 2026-10-12, finding 1)
                            r"\bкроме\b|\bбез\b|\bно\s+не\b|\bа\s+не\b|\bexcept\b|\bbut\b|\bnot\b|\bexcluding\b|"
                            # review 2026-10-15: conditional, deferred, sarcastic or skipping requests are no go-ahead
                            r"\bесли\b|\bкогда\b|\bконечно\b|\bпропусти|\bif\b|\bwhen\b|\bskip\b|" + DEFERRED,
-                           re.IGNORECASE)
+                           re.IGNORECASE))
 _PID = r"(?!1\b)[1-9]\d*"
 _TK_FLAG = r"(?:/{1,2}|-)[TF]\b"        # git-bash needs //T, cmd takes /T
 _TK_PID = r"(?:/{1,2}|-)PID"
@@ -1998,14 +2015,26 @@ def _human_text(e) -> str | None:
     return unicodedata.normalize("NFC", text.translate(FULLWIDTH_ASCII)) if text is not None else None
 
 
-def _plain_letters(text: str) -> str:
-    """Third review PR 136: «не\u200bудаляй» and a combining mark inside «не» hid a negation. For the refusal
-    word checks only (_OwnWords) her text is read NFC-composed, a format character (zero-width, bidi) as a
-    space (it separates words to the eye) and without leftover combining marks. Paths and names are matched
-    against her text without this folding (security review of bc85039: `cafe` + U+0301 folded to `cafe` would
-    have named another path)."""
-    text = unicodedata.normalize("NFC", text)
-    return "".join(" " if unicodedata.category(c) == "Cf" else c for c in text if unicodedata.category(c) != "Mn")
+def _plain_letters(text: str, joined: bool = False) -> str:
+    """Third review PR 136: «не\u200bудаляй» and a combining mark inside «не» hid a negation. For the refusal,
+    hesitation and question checks only (every _Folded pattern) her text is read NFC-composed, without leftover
+    combining marks, and a format character (zero-width, bidi) as a space, or with joined=True as nothing.
+    Paths and names are matched against her text without this folding (security review of bc85039: `cafe` +
+    U+0301 folded to `cafe` would have named another path)."""
+    gap = "" if joined else " "
+    out: list[str] = []
+    for c in unicodedata.normalize("NFD", text):
+        if unicodedata.category(c) == "Cf":
+            out.append(gap)
+        elif unicodedata.category(c) != "Mn":
+            out.append(c)
+        elif out and unicodedata.normalize("NFC", out[-1] + c) in _KEPT_MARKED:
+            out[-1] = unicodedata.normalize("NFC", out[-1] + c)  # й and ё are letters of their own
+    return "".join(out)
+
+
+# A mark on a letter is dropped («к\u0301акой» reads «какой»), except where it makes a Russian letter of its own.
+_KEPT_MARKED = frozenset("йЙёЁ")
 
 
 def _human_text_raw(e) -> str | None:
@@ -2357,6 +2386,11 @@ OFFER_LEAD = re.compile(
     re.IGNORECASE)
 
 
+# owner 2026-10-30: a condition in the sentence that leads into an offer voids it
+LEAD_IN_CONDITION = _Folded(re.compile(r"\bесли\b|\bif\b|\bкогда\b|\bwhen\b|\bиначе\b|\botherwise\b|\bunless\b|"
+                                       r"\bв\s+случае\b|\bin\s+case\b", re.IGNORECASE))
+
+
 def _offered_spans(text: str, strict: bool) -> list[str]:
     """Code spans my answer offers. strict (a bare yes): the span ends its line, the text before it on that line
     ends with OFFER_LEAD, the previous line sets no condition and the next line does not take it back."""
@@ -2378,8 +2412,7 @@ def _offered_spans(text: str, strict: bool) -> list[str]:
             # owner 2026-10-30: only the sentence that leads into the offer can set its condition; an
             # earlier sentence of the paragraph ("хук пропускает, только если ...") explains, not conditions
             lead_in = re.split(r"(?<=[.!?…])\s+", prev.strip())[-1]
-            if re.search(r"\bесли\b|\bif\b|\bкогда\b|\bwhen\b|\bиначе\b|\botherwise\b|\bunless\b|\bв\s+случае\b|"
-                         r"\bin\s+case\b", lead_in, re.IGNORECASE) or (
+            if LEAD_IN_CONDITION.search(lead_in) or (
                     nxt and (PROPOSAL_NOT_GO.search(nxt) or NOT_A_GO.search(nxt.replace("?", " "))
                              or CANCEL_WORDS.search(nxt))):
                 continue
@@ -2570,6 +2603,10 @@ def _restart_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[
     return True, "restart"
 
 
+# any negation next to her pasted stop line (owner 2026-11-21)
+STOP_LINE_NOT = _Folded(re.compile(r"\bне\b|\bнет\b|\bпогоди|\bподожди|\bоставь|\bdon'?t\b|\bno\b", re.IGNORECASE))
+
+
 def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[bool, str]:
     """A stop passes on the owner's own request to stop/kill, or on a bare yes to my proposal to stop."""
     if event.get("tool_name") == "PowerShell":   # fifth review: there `kill` is Stop-Process; no Windows path yet
@@ -2582,8 +2619,7 @@ def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[boo
         # her own pasted stop line is the request; a question on another line is about something else,
         # but a stop negation or condition anywhere still refuses.
         rest = PASTED_STOP_LINE.sub("", prompt)
-        if NOT_A_STOP_GO.search(rest) or re.search(r"\bне\b|\bнет\b|\bпогоди|\bподожди|\bоставь|\bdon'?t\b|\bno\b",
-                                                   rest, re.IGNORECASE):
+        if NOT_A_STOP_GO.search(rest) or STOP_LINE_NOT.search(rest):
             return False, "the request negates, hesitates or asks a question"
         prompt = "\n".join(pasted)
     elif NOT_A_GO.search(prompt) or NOT_A_STOP_GO.search(prompt):
@@ -2779,7 +2815,7 @@ ROW_DELETE_SEGMENT = re.compile(
     r"(?:\s+" + ROW_DELETE_C + r")+(?:\s+2>&1)?\s*;?", re.IGNORECASE)
 # review 2026-11-19: no -h (the host is the ssh target) and -d is required and must be named too, so a named
 # `t 1` cannot be removed from another database; «сохрани/keep» next to a row also voids the request
-ROW_KEEP = re.compile(r"\bсохран|\bне\s+трог", re.IGNORECASE)
+ROW_KEEP = _Folded(re.compile(r"\bсохран|\bне\s+трог", re.IGNORECASE))
 
 
 def row_delete_targets(cmd: str) -> list[tuple[str, str]] | None:
@@ -3026,10 +3062,10 @@ TEMP_MENTION = re.compile(r"темп|\btemp\b|\btmp\b|временн", re.IGNORE
 #   review 2026-10-15 (HOLD, fixed): negations after the verb and in English, "нельзя переносить", a destination
 #   with `..` or a junction out of temp, a source behind a junction, and a bare yes to my answer that negated.
 _MOVE_VERB = r"(?:перенос|перенес|перемест|перелож|move)"
-NOT_A_MOVE_GO = re.compile(
+NOT_A_MOVE_GO = _Folded(re.compile(
     r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+)?(?:" + _MOVE_VERB[3:-1] + r"|трог)|"
     r"нельзя\s+(?:\w+\s+)?" + _MOVE_VERB + r"|" + _MOVE_VERB + r"\w*(?:\s+\S+){0,4}\s+не\s+(?:надо|нужно|стоит|буду)|"
-    r"\b(?:don'?t|do\s+not|never|won'?t|will\s+not)\b|\bоставь|\?", re.IGNORECASE)
+    r"\b(?:don'?t|do\s+not|never|won'?t|will\s+not)\b|\bоставь|\?", re.IGNORECASE))
 
 
 def move_to_temp_parts(cmd: str) -> tuple[str | None, list[str], str] | None:

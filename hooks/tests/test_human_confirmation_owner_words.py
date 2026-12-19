@@ -122,6 +122,56 @@ class OwnerWords(unittest.TestCase):
         for target in ("/srv/a/b/нейросеть-keep/x.bin", "/srv/a/b/no-cache/x.bin", "/srv/a/b/never-used/x.bin"):
             self.assertTrue(self.ok(f"rm {target}", f"удали {target}"), target)
 
+    def test_every_refusal_pattern_reads_folded_text(self) -> None:
+        # security review of PR 136: one folding for every negation, hesitation and question check
+        names = ("NOT_A_GO", "NOT_A_DISABLE_GO", "RELOCATE_NOT", "NOT_A_RESTART_GO", "NOT_A_STOP_GO", "STOP_LINE_NOT",
+                 "NOT_A_MOVE_GO", "PROPOSAL_NOT_GO", "CANCEL_WORDS", "OPTION_LIST", "ROW_KEEP", "LEAD_IN_CONDITION",
+                 "REFERENCE_LINE", "INSTRUCTION_LINE")
+        for name in names:
+            self.assertIsInstance(getattr(hcg, name), hcg._Folded, name)
+        samples = {"NOT_A_GO": "не удаляй", "NOT_A_DISABLE_GO": "оставь", "RELOCATE_NOT": "не переноси",
+                   "NOT_A_RESTART_GO": "не перезапускай", "NOT_A_STOP_GO": "не останавливай", "STOP_LINE_NOT": "нет",
+                   "NOT_A_MOVE_GO": "не переноси", "PROPOSAL_NOT_GO": "вместо", "CANCEL_WORDS": "отбой",
+                   "OPTION_LIST": "какой", "ROW_KEEP": "сохрани", "LEAD_IN_CONDITION": "если",
+                   "REFERENCE_LINE": "откат", "INSTRUCTION_LINE": "выполни"}
+        for name, word in samples.items():
+            rx = getattr(hcg, name)
+            self.assertIsNotNone(rx.search(word), name)
+            for mark in ("\u200b", "\u2060", "\ufeff", "\u0301", "\u200d"):
+                hidden = word[0] + mark + word[1:]
+                self.assertIsNotNone(rx.search(hidden), f"{name}: {hidden!r}")
+        self.assertIsNone(hcg.NOT_A_GO.search("удали /srv/a/b/model.bin"))
+
+    def test_hidden_negation_on_every_approval_path(self) -> None:
+        zw = "\u200b"
+        # delete
+        self.assertFalse(self.ok(RM_MODEL, f"удали {MODEL}\nне{zw}удаляй"))
+        # move into temp
+        src, dest =self.work / "src", self.work / "dest"
+        src.mkdir()
+        dest.mkdir()
+        (src / "a.log").write_text("x", encoding="utf-8")
+        mv = f"mv -n {(src / 'a.log').as_posix()} {dest.as_posix()}/"
+        self.assertTrue(hcg.move_to_temp_parts(mv))
+        ask = "наведи порядок, а файлы, которые нельзя удалить, надо переносить внутрь темп"
+        move = hcg._move_temp_approval(mv, ask, "", {"tool_name": "Bash"})
+        self.assertTrue(move[0], move)
+        self.assertFalse(hcg._move_temp_approval(mv, f"не{zw}переноси файлы в темп", "", {"tool_name": "Bash"})[0])
+        self.assertFalse(hcg._move_temp_approval(mv, f"{ask}, но о{zw}ставь", "", {"tool_name": "Bash"})[0])
+        # stop (her pasted line, then a negation beside it)
+        stop = "task" + "kill //PID 21852"
+        self.assertTrue(self.verdict(stop, stop)[0], self.verdict(stop, stop))
+        self.assertFalse(self.ok(stop, f"{stop}\nн{zw}ет"))
+        self.assertFalse(self.ok(stop, f"не{zw}надо {stop}"))
+        # restart
+        self.assertTrue(hcg._restart_approval("reboot", "перезагрузи сервер", "", {"session_id": "t"})[0])
+        self.assertFalse(hcg._restart_approval("reboot", f"не{zw}перезагружай сервер", "", {"session_id": "t"})[0])
+        # a proposal that declines, and a cancelled disable request
+        unit = "ssh h 'sudo -n systemctl disable jobs-a2'"
+        self.assertTrue(self.ok(unit, "убери jobs-a2 из автозапуска"), self.verdict(unit, "убери jobs-a2 из автозапуска"))
+        self.assertFalse(self.ok(unit, f"убери jobs-a2 из автозапуска, от{zw}бой"))
+        self.assertFalse(self.ok(unit, f"убери jobs-a2 из автозапуска, хотя о{zw}ставь"))
+
     def test_her_own_html_comment_is_her_words(self) -> None:
         self.assertFalse(self.ok(RM_MODEL, f"удали {MODEL} <!-- не трогай -->"))
         self.assertFalse(self.ok(RM_MODEL, f"<!-- keep? -->\nудали {MODEL}"))
