@@ -64,6 +64,20 @@ BROKEN_PROVIDER_SOURCE = '''
 def detect_keywords(text, *, profile="shared"):
     raise ValueError("provider bug")
 '''
+LOAD_ATTRIBUTE_ERROR_SOURCE = '''
+raise AttributeError("provider import bug")
+'''
+LOAD_SYSTEM_EXIT_SOURCE = '''
+raise SystemExit(0)
+'''
+CALL_ATTRIBUTE_ERROR_SOURCE = '''
+def detect_keywords(text, *, profile="shared"):
+    return None.missing
+'''
+CALL_SYSTEM_EXIT_SOURCE = '''
+def detect_keywords(text, *, profile="shared"):
+    raise SystemExit(0)
+'''
 BAD_SHAPE_PROVIDER_SOURCE = '''
 def detect_keywords(text, *, profile="shared"):
     return ["example-local-skill"]
@@ -78,8 +92,17 @@ def route_provider_cases() -> None:
         (root / "provider.py").write_text(PROVIDER_SOURCE, encoding="utf-8")
         (root / "broken.py").write_text(BROKEN_PROVIDER_SOURCE, encoding="utf-8")
         (root / "badshape.py").write_text(BAD_SHAPE_PROVIDER_SOURCE, encoding="utf-8")
+        unusual = {
+            "load_attr": LOAD_ATTRIBUTE_ERROR_SOURCE,
+            "load_exit": LOAD_SYSTEM_EXIT_SOURCE,
+            "call_attr": CALL_ATTRIBUTE_ERROR_SOURCE,
+            "call_exit": CALL_SYSTEM_EXIT_SOURCE,
+        }
+        for name, source in unusual.items():
+            (root / f"{name}.py").write_text(source, encoding="utf-8")
         manifests = {}
         for name, providers in {
+            **{name: [str(root / f"{name}.py")] for name in unusual},
             "ok": [str(root / "provider.py")],
             "missing": [str(root / "absent.py")],
             "broken": [str(root / "broken.py")],
@@ -119,7 +142,7 @@ def route_provider_cases() -> None:
         require(render(provider_task, env=home_env)["selected_skills"] == ["example-local-skill"],
                 "default manifest must be read")
 
-        for name in ("missing", "broken", "garbage", "badshape", "notlist"):
+        for name in ("missing", "broken", "garbage", "badshape", "notlist", *unusual):
             env = provider_env(name)
             result = subprocess.run(
                 [sys.executable, str(HOOK), "--task", provider_task, "--profile", "claude"],

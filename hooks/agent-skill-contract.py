@@ -90,8 +90,10 @@ def route_providers() -> list:
             if not callable(getattr(module, "detect_keywords", None)):
                 raise ValueError(f"{raw} has no detect_keywords()")
             loaded.append(module.detect_keywords)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, SyntaxError, ImportError) as exc:
-        raise RouteProviderError(f"route providers in {manifest} cannot be loaded: {exc}") from exc
+    # Provider code is arbitrary: any failure, SystemExit included, must block, not
+    # crash the hook with a non-blocking exit code and let delegation pass uncontracted.
+    except (Exception, SystemExit) as exc:
+        raise RouteProviderError(f"route providers in {manifest} cannot be loaded: {exc!r}") from exc
     _PROVIDERS = loaded
     return _PROVIDERS
 
@@ -101,7 +103,7 @@ def all_matches(task_text: str, profile: str) -> list[dict]:
     for provider in route_providers():
         try:
             extra = provider(task_text, profile=profile)
-        except Exception as exc:  # a provider bug must not pass as "no match"
+        except (Exception, SystemExit) as exc:  # a provider bug must not pass as "no match"
             raise RouteProviderError(f"route provider failed: {exc!r}") from exc
         if not isinstance(extra, list) or not all(isinstance(item, dict) for item in extra):
             raise RouteProviderError("route provider must return a list of dicts")
@@ -569,6 +571,10 @@ def main(argv: list[str] | None = None) -> int:
     except RouteProviderError as exc:
         log("WARN", "agent-skill-contract", "block", "route-provider-error", str(exc))
         block(f"Skill routing is broken, so no task-bound contract can be rendered: {exc}")
+        return 0
+    except Exception as exc:  # allow()/block() exit via SystemExit and pass through
+        log("WARN", "agent-skill-contract", "block", "unexpected-error", repr(exc))
+        block(f"agent-skill-contract failed, so no task-bound contract can be checked: {exc!r}")
         return 0
 
 
