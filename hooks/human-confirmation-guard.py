@@ -2067,9 +2067,8 @@ def _without_reminder_blocks(content):
     for b in content:
         text = b.get("text") if isinstance(b, dict) else None
         if isinstance(text, str) and text.lstrip().startswith("<system-reminder>"):
-            end = text.rfind("</system-reminder>")
-            tail = text[end + len("</system-reminder>"):] if end >= 0 else ""   # unclosed: all the host's
-            if not tail.strip():
+            _, closed, tail = text.rpartition("</system-reminder>")
+            if not closed or not tail.strip():   # unclosed: all the host's
                 continue
             b = {**b, "text": tail}
         out.append(b)
