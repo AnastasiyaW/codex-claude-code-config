@@ -2012,28 +2012,31 @@ FULLWIDTH_ASCII = {c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}
 
 def _human_text(e) -> str | None:
     text = _human_text_raw(e)
-    return unicodedata.normalize("NFC", text.translate(FULLWIDTH_ASCII)) if text is not None else None
+    # fourth review PR 136: no Unicode normalization here; `cafe` + U+0301 and `café` are two names on disk
+    return text.translate(FULLWIDTH_ASCII) if text is not None else None
 
 
 def _plain_letters(text: str, joined: bool = False) -> str:
     """Third review PR 136: «не\u200bудаляй» and a combining mark inside «не» hid a negation. For the refusal,
-    hesitation and question checks only (every _Folded pattern) her text is read NFC-composed, without leftover
-    combining marks, and a format character (zero-width, bidi) as a space, or with joined=True as nothing.
+    hesitation and question checks only (every _Folded pattern) her text is read decomposed, and a format
+    character (zero-width, bidi) or a combining mark is read as a space, or with joined=True as nothing. Both
+    readings are checked: «н\u0301е» needs the joined one, «о\u0301не трогай» the spaced one (fourth review).
     Paths and names are matched against her text without this folding (security review of bc85039: `cafe` +
     U+0301 folded to `cafe` would have named another path)."""
     gap = "" if joined else " "
     out: list[str] = []
     for c in unicodedata.normalize("NFD", text):
-        if unicodedata.category(c) == "Cf":
-            out.append(gap)
-        elif unicodedata.category(c) != "Mn":
+        cat = unicodedata.category(c)
+        if cat not in ("Cf", "Mn"):
             out.append(c)
-        elif out and unicodedata.normalize("NFC", out[-1] + c) in _KEPT_MARKED:
+        elif cat == "Mn" and out and unicodedata.normalize("NFC", out[-1] + c) in _KEPT_MARKED:
             out[-1] = unicodedata.normalize("NFC", out[-1] + c)  # й and ё are letters of their own
+        else:
+            out.append(gap)
     return "".join(out)
 
 
-# A mark on a letter is dropped («к\u0301акой» reads «какой»), except where it makes a Russian letter of its own.
+# A mark on a letter is not a letter («к\u0301акой» reads «какой»), except where it makes a Russian letter of its own.
 _KEPT_MARKED = frozenset("йЙёЁ")
 
 
@@ -2054,12 +2057,19 @@ def _human_text_raw(e) -> str | None:
 
 def _without_reminder_blocks(content):
     """owner 2026-10-28 (queued) and 2026-12-19 (typed): the host writes her prompt as content blocks, a
-    reminder with other sessions' reports plus her text. A reminder block is dropped whole: a closing tag
-    quoted inside it must not end the strip early and leave its «?» as her words."""
+    reminder with other sessions' reports plus her text, each its own block. A block made only of reminders
+    is dropped whole. Fourth review: a block with her words between or after reminders is kept, and
+    HOST_MARKUP strips the reminders inside it; a closing tag quoted inside a reminder then leaves text behind,
+    which can only add a refusal."""
     if not isinstance(content, list):
         return content
     return [b for b in content if not (isinstance(b, dict) and isinstance(b.get("text"), str)
-                                       and b["text"].lstrip().startswith("<system-reminder>"))]
+                                       and REMINDERS_ONLY.fullmatch(b["text"]))]
+
+
+# One or more host reminders and nothing else; the host writes each as `<system-reminder>\n...\n</system-reminder>`.
+REMINDERS_ONLY = re.compile(r"(?:\s*<system-reminder>(?:(?!</?system-reminder>).)*</system-reminder>)+\s*",
+                            re.DOTALL)
 
 
 # review PR 136: only the host's own markers (`<!-- reply 1 -->`, `<!-- reply -->`, `<!-- attach -->`, counted in
