@@ -934,15 +934,24 @@ def decide(cmd: str) -> tuple[bool, str | None]:
 # no `,;—()«»!`, so «удали /x?» still asks, «удали /x,не трогай /y» still refuses (review PR 136) and a path
 # with spaces or brackets leaves its words in (fail closed); `и/или`, `keep/delete` are not paths.
 PATH_TOKEN = re.compile(r"(?<![\w.:/\\~-])(?:[A-Za-z]:[\\/]|~[\\/]|/)[\w.\-+~@#%=/\\:]*")
+# Second review PR 136: «удали /srv/y.не трогай», «/srv/y-нет» glue her negation into the token. A Russian
+# refusal word as a whole word of a path is still read as hers (fail closed: a folder named «не-трогать»
+# needs another wording); English words such as keep / no stay names (`input-fresh-keep`, `no-cache`).
+PATH_NEGATION = re.compile(r"\b(?:не|нет|ни|нельзя|оставь\w*|погоди|подожди|стоп)\b", re.IGNORECASE)
 
 
 class _OwnWords:
-    """A refusal word pattern judged on the text with absolute-path tokens removed."""
+    """A refusal word pattern judged on the text with absolute-path tokens removed; a Russian refusal word
+    inside a token still refuses."""
 
     def __init__(self, rx: re.Pattern) -> None:
         self.rx = rx
 
     def search(self, text: str):
+        for token in PATH_TOKEN.findall(text):
+            hit = PATH_NEGATION.search(token)
+            if hit:
+                return hit
         return self.rx.search(PATH_TOKEN.sub(" ", text))
 
 

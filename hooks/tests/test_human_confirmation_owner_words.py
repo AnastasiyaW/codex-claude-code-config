@@ -86,6 +86,20 @@ class OwnerWords(unittest.TestCase):
             self.assertIsNotNone(hcg.NOT_A_GO.search(f"удали {MODEL}{tail}"), tail)
         self.assertTrue(self.ok(RM_MODEL, f"удали {MODEL}"))
 
+    def test_russian_negation_glued_into_the_token_still_refuses(self) -> None:
+        # second review PR 136: the command deletes exactly the token she typed
+        for target, prompt in (("/srv/a/b/y.не", "удали /srv/a/b/y.не трогай"),
+                               ("/srv/a/b/y.не", "удали /srv/a/b/y.не удаляй"),
+                               ("/srv/a/b/y-нет", "удали /srv/a/b/y-нет"),
+                               ("/srv/a/b/y=нет", "удали /srv/a/b/y=нет"),
+                               ("/srv/a/b/y=оставь", "удали /srv/a/b/y=оставь"),
+                               ("/srv/a/b/стоп/y.bin", "удали /srv/a/b/стоп/y.bin"),
+                               ("D:/w/Не-трогать/x.bin", "удали D:\\w\\Не-трогать\\x.bin")):
+            self.assertFalse(self.ok(f"rm {target}", prompt), prompt)
+        # Cyrillic names without a refusal word and English words stay names
+        for target in ("/srv/a/b/нейросеть-keep/x.bin", "/srv/a/b/no-cache/x.bin", "/srv/a/b/never-used/x.bin"):
+            self.assertTrue(self.ok(f"rm {target}", f"удали {target}"), target)
+
     def test_her_own_html_comment_is_her_words(self) -> None:
         self.assertFalse(self.ok(RM_MODEL, f"удали {MODEL} <!-- не трогай -->"))
         self.assertFalse(self.ok(RM_MODEL, f"<!-- keep? -->\nудали {MODEL}"))
