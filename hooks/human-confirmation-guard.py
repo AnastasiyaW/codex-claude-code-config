@@ -2057,19 +2057,23 @@ def _human_text_raw(e) -> str | None:
 
 def _without_reminder_blocks(content):
     """owner 2026-10-28 (queued) and 2026-12-19 (typed): the host writes her prompt as content blocks, a
-    reminder with other sessions' reports plus her text, each its own block. A block made only of reminders
-    is dropped whole. Fourth review: a block with her words between or after reminders is kept, and
-    HOST_MARKUP strips the reminders inside it; a closing tag quoted inside a reminder then leaves text behind,
-    which can only add a refusal."""
+    reminder with other sessions' reports plus her text. In a block that starts with a reminder, everything
+    up to the LAST closing tag is the host's: a closing tag quoted inside a reminder must not end it early and
+    leave its «?» or «удали» as her words. Fourth review: text after the last closing tag is hers (7 of 4073
+    reminder-led blocks in 400 transcripts, 2026-12-19, carry her words there), so it is kept."""
     if not isinstance(content, list):
         return content
-    return [b for b in content if not (isinstance(b, dict) and isinstance(b.get("text"), str)
-                                       and REMINDERS_ONLY.fullmatch(b["text"]))]
-
-
-# One or more host reminders and nothing else; the host writes each as `<system-reminder>\n...\n</system-reminder>`.
-REMINDERS_ONLY = re.compile(r"(?:\s*<system-reminder>(?:(?!</?system-reminder>).)*</system-reminder>)+\s*",
-                            re.DOTALL)
+    out = []
+    for b in content:
+        text = b.get("text") if isinstance(b, dict) else None
+        if isinstance(text, str) and text.lstrip().startswith("<system-reminder>"):
+            end = text.rfind("</system-reminder>")
+            tail = text[end + len("</system-reminder>"):] if end >= 0 else ""   # unclosed: all the host's
+            if not tail.strip():
+                continue
+            b = {**b, "text": tail}
+        out.append(b)
+    return out
 
 
 # review PR 136: only the host's own markers (`<!-- reply 1 -->`, `<!-- reply -->`, `<!-- attach -->`, counted in
