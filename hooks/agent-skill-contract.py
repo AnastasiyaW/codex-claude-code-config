@@ -22,7 +22,9 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,17 +32,83 @@ from safety_common import allow, block, log, read_event
 from skill_contract_state import bind_agent, save_pending
 
 
-def _load_router():
-    router_path = Path(__file__).resolve().with_name("keyword-skill-router.py")
-    spec = importlib.util.spec_from_file_location("keyword_skill_router", router_path)
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load skill router from {router_path}")
+        raise RuntimeError(f"cannot load skill router from {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
+def _load_router():
+    return _load_module("keyword_skill_router", Path(__file__).resolve().with_name("keyword-skill-router.py"))
+
+
 detect_keywords = _load_router().detect_keywords
+
+# Extension point for routes that cannot ship in this repository (private products,
+# local skills). A manifest lists route-provider modules; each exposes
+# ``detect_keywords(text, *, profile) -> list[dict]`` with the same items as
+# keyword-skill-router. No manifest means no providers. A manifest that exists but
+# cannot be loaded is an error, never silently skipped: delegation is blocked.
+ROUTE_PROVIDERS_ENV = "AGENT_SKILL_ROUTE_PROVIDERS"
+DEFAULT_ROUTE_PROVIDERS = Path.home() / ".claude" / "skill-route-providers.json"
+
+
+class RouteProviderError(RuntimeError):
+    pass
+
+
+def route_providers_manifest() -> Path | None:
+    """The env value is the manifest path; an empty value disables providers."""
+    if ROUTE_PROVIDERS_ENV in os.environ:
+        value = os.environ[ROUTE_PROVIDERS_ENV].strip()
+        return Path(value).expanduser() if value else None
+    return DEFAULT_ROUTE_PROVIDERS if DEFAULT_ROUTE_PROVIDERS.exists() else None
+
+
+_PROVIDERS: list | None = None
+
+
+def route_providers() -> list:
+    global _PROVIDERS
+    if _PROVIDERS is not None:
+        return _PROVIDERS
+    manifest = route_providers_manifest()
+    if manifest is None:
+        _PROVIDERS = []
+        return _PROVIDERS
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        paths = data["providers"]
+        if not isinstance(paths, list):
+            raise ValueError("'providers' must be a list of module paths")
+        loaded = []
+        for index, raw in enumerate(paths):
+            module = _load_module(f"skill_route_provider_{index}", Path(raw).expanduser())
+            if not callable(getattr(module, "detect_keywords", None)):
+                raise ValueError(f"{raw} has no detect_keywords()")
+            loaded.append(module.detect_keywords)
+    # Provider code is arbitrary: any failure, SystemExit included, must block, not
+    # crash the hook with a non-blocking exit code and let delegation pass uncontracted.
+    except (Exception, SystemExit) as exc:
+        raise RouteProviderError(f"route providers in {manifest} cannot be loaded: {exc!r}") from exc
+    _PROVIDERS = loaded
+    return _PROVIDERS
+
+
+def all_matches(task_text: str, profile: str) -> list[dict]:
+    matches = list(detect_keywords(task_text, profile=profile))
+    for provider in route_providers():
+        try:
+            extra = provider(task_text, profile=profile)
+        except (Exception, SystemExit) as exc:  # a provider bug must not pass as "no match"
+            raise RouteProviderError(f"route provider failed: {exc!r}") from exc
+        if not isinstance(extra, list) or not all(isinstance(item, dict) for item in extra):
+            raise RouteProviderError("route provider must return a list of dicts")
+        matches.extend(extra)
+    return matches
 
 
 CONTRACT_VERSION = "4"
@@ -124,7 +192,7 @@ def select_task(task_text: str, profile: str = "claude") -> TaskSelection:
         raise ValueError(f"unsupported client profile: {profile}")
     if skill_routing_opted_out(task_text):
         return TaskSelection(profile, [], [], "user-opt-out")
-    matches = detect_keywords(task_text, profile=profile)
+    matches = all_matches(task_text, profile)
     usable = [item for item in matches if "skill" in item]
     unavailable = [item for item in matches if "unavailable_skill" in item]
     required_usable = [str(item["skill"]) for item in usable if item.get("required")]
@@ -491,9 +559,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", choices=("claude", "codex"), default="claude")
     args = parser.parse_args(argv)
     if args.task is not None:
-        return cli(args.task, args.json, args.profile)
+        try:
+            return cli(args.task, args.json, args.profile)
+        except RouteProviderError as exc:
+            print(f"agent-skill-contract: {exc}", file=sys.stderr)
+            return 2
 
     event = read_event()
+    try:
+        return handle_event(event)
+    except RouteProviderError as exc:
+        log("WARN", "agent-skill-contract", "block", "route-provider-error", str(exc))
+        block(f"Skill routing is broken, so no task-bound contract can be rendered: {exc}")
+        return 0
+    except Exception as exc:  # allow()/block() exit via SystemExit and pass through
+        log("WARN", "agent-skill-contract", "block", "unexpected-error", repr(exc))
+        block(f"agent-skill-contract failed, so no task-bound contract can be checked: {exc!r}")
+        return 0
+
+
+def handle_event(event: dict) -> int:
     tool_name = str(event.get("tool_name") or "")
     hook_event = str(event.get("hook_event_name") or "")
     if tool_name in CODEX_AGENT_TOOLS:
