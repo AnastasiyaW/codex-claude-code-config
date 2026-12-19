@@ -929,6 +929,22 @@ def decide(cmd: str) -> tuple[bool, str | None]:
 # independent review (REJECT): substring naming, relative paths, the agent's own
 # text widening scope, "remove X from file", crash-on-malformed transcript.
 # ---------------------------------------------------------------------------
+# Owner 2026-12-19 (her pasted «удали\n/…/input-fresh-keep» was read as «keep»): a word inside an
+# absolute path is part of a name, not her wording. One token, no spaces and no «?», so «удали /x?» still
+# asks and a path with spaces leaves its words in (fail closed); `и/или`, `keep/delete` are not paths.
+PATH_TOKEN = re.compile(r"(?<![\w.:/\\~-])(?:[A-Za-z]:[\\/]|~[\\/]|/)[^\s\"'`<>|?]*")
+
+
+class _OwnWords:
+    """A refusal word pattern judged on the text with absolute-path tokens removed."""
+
+    def __init__(self, rx: re.Pattern) -> None:
+        self.rx = rx
+
+    def search(self, text: str):
+        return self.rx.search(PATH_TOKEN.sub(" ", text))
+
+
 # Imperative / infinitive only: "вроде удалила" reports a past deletion, it is not a request.
 DELETE_INTENT = re.compile(
     r"\b(?:удали(?:те)?|удаляй(?:те)?|удалить|удалим|снеси(?:те)?|снести|сотри(?:те)?|стереть|"
@@ -1060,11 +1076,12 @@ DISABLE_INTENT = re.compile(
 DEFERRED = (r"\bрано\b|\bне\s+сейчас\b|\btoo\s+early\b|\bnot\s+now\b|завтра|\bчерез\s+(?:\d|час|минут|день|дн|недел|пол)|\bпосле\b|\bпозже|\bпотом\b|"
             r"\bв\s+(?:понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)|\bещ[её]\s+чего|"
             r"\btomorrow|\blater\b|\bafter\b|\bnext\s+(?:week|day|monday|tuesday|wednesday|thursday|friday)")
-NOT_A_DISABLE_GO = re.compile(r"\bдобав|\bвключ|\bверн|\bоставь|\bостан(?:ет|ется|утся|ься)\b|\bпусть\b|\bли\b|"
-                              r"\bуже\b|\bубрал[аи]?\b|\bпровер|\benable|\bkeep|\bre-?add|\brevert|\bundo|\bоткат|"
-                              # re-review 2026-10-15: conditional, deferred, sarcastic or excluding requests
-                              r"\bесли\b|\bкогда\b|\bконечно\b|\bпропусти|\bif\b|\bwhen\b|\bskip\b|" + DEFERRED,
-                              re.IGNORECASE)
+NOT_A_DISABLE_GO = _OwnWords(re.compile(
+    r"\bдобав|\bвключ|\bверн|\bоставь|\bостан(?:ет|ется|утся|ься)\b|\bпусть\b|\bли\b|"
+    r"\bуже\b|\bубрал[аи]?\b|\bпровер|\benable|\bkeep|\bre-?add|\brevert|\bundo|\bоткат|"
+    # re-review 2026-10-15: conditional, deferred, sarcastic or excluding requests
+    r"\bесли\b|\bкогда\b|\bконечно\b|\bпропусти|\bif\b|\bwhen\b|\bskip\b|" + DEFERRED,
+    re.IGNORECASE))
 # re-review 2026-10-15: a proposal that declines, offers an alternative or lists options proposes nothing
 # («`… disable worker` — не нужно», «не стану», «вместо», «Вариант 1:», «можно `…`, но лучше»); applies to stop
 # proposals too. Third review: judged only on the clauses around the span, not the whole line
@@ -1253,10 +1270,10 @@ STOP_COMPANION = re.compile(
     # owner 2026-10-29: the exit code and the unit state right after a stop
     r"echo\s+[\w=.:-]*\$\?|systemctl\s+(?:is-active|is-enabled|is-failed)(?:\s+[A-Za-z][\w@.\-]{2,})+)\s*;?")
 # Anything that makes the request not a plain go-ahead: negation, "keep", "no", a question.
-NOT_A_GO = re.compile(
+NOT_A_GO = _OwnWords(re.compile(
     r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:удал|снос|снес|стир|сотр|трог|чист|убир|замен|перезапис)|"
     r"\bнельзя\b|\bнет\b|\bоставь|\bпогоди|\bподожди|\bdon'?t\b|\bdo\s+not\b|\bnever\b|\bkeep\b|\bno\b|\?",
-    re.IGNORECASE)
+    re.IGNORECASE))
 # "убери X из файла" / "remove the print from train.py" edits a file; only a full path counts then.
 FROM_PHRASE = re.compile(r"\s(?:из|изо|from|out\s+of)\s", re.IGNORECASE)
 # My answer only has to be ABOUT deleting (a proposal "Удалю X - подтверди"); the request must ask.
@@ -1332,8 +1349,8 @@ RELOCATE_REF = re.compile(r"relocate-list:\s*(\S+?\.txt)\s+sha256:([0-9a-fA-F]{1
 RELOCATE_SCRIPT = LIST_SCRIPT.parent / "relocate_from_list.py"
 RELOCATE_INTENT = re.compile(r"перен[её]с|перенос|перемест|разлож|раскладыва|relocate|\bmove\b", re.IGNORECASE)
 RELOCATE_SEP = " => "
-RELOCATE_NOT = re.compile(r"(?<!\w)(?:не|нет|ни|стоп|погоди|подожди|оставь|not|no|don'?t|wait)(?!\w)|\?",
-                          re.IGNORECASE)
+RELOCATE_NOT = _OwnWords(re.compile(r"(?<!\w)(?:не|нет|ни|стоп|погоди|подожди|оставь|not|no|don'?t|wait)(?!\w)|\?",
+                                    re.IGNORECASE))
 
 
 # Owner decision 2026-10-11: "a general yes, without naming files, works for everything
@@ -1819,9 +1836,24 @@ def read_deletion_list(path: str, sha: str) -> tuple[list[str] | None, str]:
 def list_pasted_by_owner(prompt: str) -> bool:
     """Owner 2026-11-01 («ты мне даёшь список, я его копирую, пишу там же удали — и ты всё удаляешь»):
     her own message asks to delete, without negation or question. Whether it pastes every listed path
-    is checked per entry; then the list need not have been shown first."""
+    is checked per entry; then the list need not have been shown first. Her copy of my list line is not a
+    paste of the paths (list_ref_go)."""
     return (bool(DELETE_INTENT.search(prompt)) and not NOT_A_GO.search(prompt)
-            and not CONFIRM_ONLY.fullmatch(prompt))
+            and not CONFIRM_ONLY.fullmatch(prompt) and list_ref_go(prompt) is None)
+
+
+def list_ref_go(prompt: str) -> set[tuple[str, str]] | None:
+    """Owner 2026-12-19: her message is only `deletion-list: <path> sha256:<hex>` line(s), alone or with
+    «удали» or a bare go-ahead. Returns the (list, digest) pairs she sent, else None. It approves like a bare
+    yes to the answer that showed that line: the digest binds the content, the irreplaceable still needs her
+    own words."""
+    refs = LIST_REF.findall(prompt)
+    if not refs:
+        return None
+    rest = LIST_REF.sub(" ", prompt).strip()
+    if rest and not (CONFIRM_ONLY.fullmatch(rest) or COPY_LEAD.fullmatch(rest)):
+        return None
+    return {(_list_key(p), s.lower()) for p, s in refs}
 
 
 def _pasted_lines(prompt: str) -> set[str]:
@@ -1858,10 +1890,14 @@ def list_delete_request(cmd: str, prompt: str, answer: str) -> tuple[list[tuple[
     if not same:
         return None, f"only {LIST_SCRIPT.as_posix()} may act on a deletion list"
     path, sha = argv[2], argv[4]
+    sent = list_ref_go(prompt)
     pasted = list_pasted_by_owner(prompt)
-    if not pasted and not CONFIRM_ONLY.fullmatch(prompt):
-        return None, ("a list delete needs a bare go-ahead to the answer that showed the list, "
-                      "or her own request to delete that pastes every listed path")
+    if sent is not None:
+        if (_list_key(path), sha.lower()) not in sent:
+            return None, "the deletion-list line in her message names another list or digest"
+    elif not pasted and not CONFIRM_ONLY.fullmatch(prompt):
+        return None, ("a list delete needs a bare go-ahead (or «удали» with the shown deletion-list line) to "
+                      "the answer that showed the list, or her own request to delete that pastes every listed path")
     shown = {(_list_key(p), s.lower()) for p, s in LIST_REF.findall(answer)}
     if not pasted and (_list_key(path), sha.lower()) not in shown:
         return None, "this list and digest were not shown in my last answer"
@@ -1950,20 +1986,24 @@ def _human_text_raw(e) -> str | None:
     (host-written `queued_command` attachment, origin.kind=human). Task notifications and
     cross-session messages carry another origin or isMeta and never count (owner 2026-10-11)."""
     if _is_human_prompt(e):
-        return _entry_text(e["message"].get("content"))
+        return _entry_text(_without_reminder_blocks(e["message"].get("content")))
     a = e.get("attachment") if e.get("type") == "attachment" and not e.get("isSidechain") else None
     origin = a.get("origin") if isinstance(a, dict) else None
     if (isinstance(a, dict) and a.get("type") == "queued_command" and a.get("commandMode") == "prompt"
             and isinstance(origin, dict) and origin.get("kind") == "human" and not a.get("isMeta")
             and isinstance(a.get("prompt"), (str, list))):
-        # owner 2026-10-28: the host also writes the prompt as content blocks (a reminder plus her text).
-        # A reminder block is dropped whole: a closing tag quoted inside it must not end the strip early.
-        prompt = a["prompt"]
-        if isinstance(prompt, list):
-            prompt = [b for b in prompt if not (isinstance(b, dict) and isinstance(b.get("text"), str)
-                                                and b["text"].lstrip().startswith("<system-reminder>"))]
-        return _entry_text(prompt)
+        return _entry_text(_without_reminder_blocks(a["prompt"]))
     return None
+
+
+def _without_reminder_blocks(content):
+    """owner 2026-10-28 (queued) and 2026-12-19 (typed): the host writes her prompt as content blocks, a
+    reminder with other sessions' reports plus her text. A reminder block is dropped whole: a closing tag
+    quoted inside it must not end the strip early and leave its «?» as her words."""
+    if not isinstance(content, list):
+        return content
+    return [b for b in content if not (isinstance(b, dict) and isinstance(b.get("text"), str)
+                                       and b["text"].lstrip().startswith("<system-reminder>"))]
 
 
 HOST_MARKUP = re.compile(r"<system-reminder>.*?</system-reminder>|<!--.*?-->", re.DOTALL)
@@ -2050,12 +2090,13 @@ def expand_owner_list_files(prompt: str, ts: str) -> tuple[str, str]:
     boundary stated in rules/deletion-confirm-and-verify.md). Returns (prompt with the lines appended,
     why a named file or line was not used); the caller feeds that only to the path-deletion branches."""
     # «удали C:\x\notes.txt» deletes that file; only «по списку / из файла» reads it as a list
-    words = OWNER_LIST_FILE.sub(" ", prompt)  # «list» inside a path name is not her wording
+    named = LIST_REF.sub(" ", prompt)  # my `deletion-list:` line copied back is judged by list_ref_go
+    words = OWNER_LIST_FILE.sub(" ", named)  # «list» inside a path name is not her wording
     if not DELETE_INTENT.search(words) or NOT_A_GO.search(words) or not OWNER_LIST_WORD.search(words):
         return prompt, ""
     sent = parse_ts(ts)
     extra, why = [], ""
-    for m in OWNER_LIST_FILE.finditer(prompt):
+    for m in OWNER_LIST_FILE.finditer(named):
         name = m.group(0).strip()
         try:
             raw = Path(name.replace("\\", "/")).expanduser()
@@ -3357,7 +3398,9 @@ def approved_by_owner(cmd: str, event: dict) -> tuple[bool, str]:
         return False, "no human prompt in the transcript"
     prompt, answer = req
     paths_prompt, list_why = prompt, ""
-    if OWNER_LIST_FILE.search(prompt):  # the timestamp costs a second transcript read; only for a named .txt
+    # the timestamp costs a second transcript read; only for a named .txt. Her copy of my `deletion-list:`
+    # line is not a list file she names (list_ref_go judges it against my answer).
+    if OWNER_LIST_FILE.search(LIST_REF.sub(" ", prompt)):
         full = owner_request_at(event.get("transcript_path") or "")
         paths_prompt, list_why = expand_owner_list_files(prompt, full[2] if full else "")
     ok, why = _approved_by_owner(cmd, event, prompt, answer, paths_prompt)
@@ -3682,9 +3725,11 @@ def main() -> None:
         "«да/удаляй» на мой ответ, где эти файлы перечислены. Предложи удаление готовым к копированию "
         "блоком кода: первая строка `удали`, ниже полные пути, по одному на строку (без «ответь да»); "
         "владелица копирует блок целиком и отправляет его как своё сообщение. "
-        "Длинный список: запиши пути в ~/.claude/state/deletion-lists/<имя>.txt, покажи владельцу "
-        "строку из `python ~/.claude/claude-code-config/scripts/delete_from_list.py <список> --show` "
-        "(deletion-list: <путь> sha256:<хэш>) и после его «да» выполни "
+        "Длинный список: запиши пути в ~/.claude/state/deletion-lists/<имя>.txt и всё равно покажи "
+        "владельцу полный блок `удали` + все пути (до ~300 строк), а рядом для сверки строку из "
+        "`python ~/.claude/claude-code-config/scripts/delete_from_list.py <список> --show` "
+        "(deletion-list: <путь> sha256:<хэш>). Её отправленный блок, её «да» или «удали» вместе с "
+        "этой строкой одобряют ровно этот список: выполни "
         "`python ~/.claude/claude-code-config/scripts/delete_from_list.py <список> --sha <хэш>`. "
         "Маркеры в команде, env и файлы агента не являются одобрением.\n\n"
         "Перенос папок (Move-Item/mv) внутри одного диска: строки `ИСТОЧНИК => НАЗНАЧЕНИЕ` в "
