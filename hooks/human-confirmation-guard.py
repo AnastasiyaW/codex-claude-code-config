@@ -2060,19 +2060,33 @@ def _without_reminder_blocks(content):
     reminder with other sessions' reports plus her text. In a block that starts with a reminder, everything
     up to the LAST closing tag is the host's: a closing tag quoted inside a reminder must not end it early and
     leave its «?» or «удали» as her words. Fourth review: text after the last closing tag is hers (7 of 4073
-    reminder-led blocks in 400 transcripts, 2026-12-19, carry her words there), so it is kept."""
+    reminder-led blocks in 400 transcripts, 2026-12-19, carry her words there), so it is kept. Fifth review:
+    text outside whole reminders before that tag may be hers too (a pasted `</system-reminder>`); it is kept
+    when it holds a refusal, so it can only refuse."""
     if not isinstance(content, list):
         return content
     out = []
     for b in content:
         text = b.get("text") if isinstance(b, dict) else None
         if isinstance(text, str) and text.lstrip().startswith("<system-reminder>"):
-            _, closed, tail = text.rpartition("</system-reminder>")
-            if not closed or not tail.strip():   # unclosed: all the host's
+            head, closed, tail = text.rpartition("</system-reminder>")
+            stray = WHOLE_REMINDER.sub(" ", head + closed) if closed else text
+            if any(rx.search(stray) for rx in _refusal_patterns()):
+                tail = stray + "\n" + tail
+            elif not closed or not tail.strip():   # unclosed: all the host's
                 continue
             b = {**b, "text": tail}
         out.append(b)
     return out
+
+
+WHOLE_REMINDER = re.compile(r"<system-reminder>(?:(?!</?system-reminder>).)*</system-reminder>|</?system-reminder>",
+                            re.DOTALL)
+
+
+def _refusal_patterns() -> tuple:
+    return (NOT_A_GO, NOT_A_DISABLE_GO, RELOCATE_NOT, NOT_A_RESTART_GO, NOT_A_STOP_GO, STOP_LINE_NOT,
+            NOT_A_MOVE_GO, CANCEL_WORDS, ROW_KEEP)
 
 
 # review PR 136: only the host's own markers (`<!-- reply 1 -->`, `<!-- reply -->`, `<!-- attach -->`, counted in
