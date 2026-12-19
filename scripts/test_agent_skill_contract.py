@@ -10,7 +10,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-HOOK = ROOT / "hooks" / "agent-skill-contract.py"
+# mutation_probe.py --dir-env runs this suite against a mutated copy of hooks/.
+HOOK = Path(os.environ.get("AGENT_SKILL_CONTRACT_HOOKS_DIR") or ROOT / "hooks") / "agent-skill-contract.py"
+ROUTE_PROVIDERS_ENV = "AGENT_SKILL_ROUTE_PROVIDERS"
+# The suite checks the shipped routes only: a machine's own providers stay out.
+os.environ[ROUTE_PROVIDERS_ENV] = ""
 
 
 def invoke(event: dict, env: dict | None = None) -> tuple[int, str]:
@@ -34,19 +38,96 @@ def require(condition: bool, detail: str) -> None:
         raise AssertionError(detail)
 
 
-def render(task_text: str, profile: str = "claude") -> dict:
+def render(task_text: str, profile: str = "claude", env: dict | None = None) -> dict:
     result = subprocess.run(
         [sys.executable, str(HOOK), "--task", task_text, "--json", "--profile", profile],
         text=True,
         capture_output=True,
         encoding="utf-8",
         check=True,
+        env=env,
     )
     return json.loads(result.stdout)
 
 
-def dispatched(task_text: str) -> str:
-    return task_text + "\n\n" + str(render(task_text)["contract"])
+def dispatched(task_text: str, env: dict | None = None) -> str:
+    return task_text + "\n\n" + str(render(task_text, env=env)["contract"])
+
+
+PROVIDER_SOURCE = '''
+def detect_keywords(text, *, profile="shared"):
+    if "zebra widget" not in text:
+        return []
+    return [{"skill": "example-local-skill", "description": "local", "refs": [], "required": True}]
+'''
+BROKEN_PROVIDER_SOURCE = '''
+def detect_keywords(text, *, profile="shared"):
+    raise ValueError("provider bug")
+'''
+BAD_SHAPE_PROVIDER_SOURCE = '''
+def detect_keywords(text, *, profile="shared"):
+    return ["example-local-skill"]
+'''
+
+
+def route_provider_cases() -> None:
+    """Optional local route providers reach the contract; a broken one blocks."""
+    provider_task = "Draw the zebra widget poster for the local campaign."
+    with tempfile.TemporaryDirectory(prefix="skill-route-providers-") as tmp:
+        root = Path(tmp)
+        (root / "provider.py").write_text(PROVIDER_SOURCE, encoding="utf-8")
+        (root / "broken.py").write_text(BROKEN_PROVIDER_SOURCE, encoding="utf-8")
+        (root / "badshape.py").write_text(BAD_SHAPE_PROVIDER_SOURCE, encoding="utf-8")
+        manifests = {}
+        for name, providers in {
+            "ok": [str(root / "provider.py")],
+            "missing": [str(root / "absent.py")],
+            "broken": [str(root / "broken.py")],
+            "badshape": [str(root / "badshape.py")],
+            "notlist": str(root / "provider.py"),
+        }.items():
+            manifests[name] = root / f"{name}.json"
+            manifests[name].write_text(json.dumps({"providers": providers}), encoding="utf-8")
+        (root / "garbage.json").write_text("{not json", encoding="utf-8")
+        manifests["garbage"] = root / "garbage.json"
+
+        def provider_env(name: str) -> dict:
+            env = dict(os.environ)
+            env[ROUTE_PROVIDERS_ENV] = str(manifests[name])
+            return env
+
+        ok_env = provider_env("ok")
+        payload = render(provider_task, env=ok_env)
+        require(payload["selected_skills"] == ["example-local-skill"], json.dumps(payload))
+        require(payload["route"] == "curated", json.dumps(payload))
+        require(render(provider_task)["selected_skills"] == [], "providers disabled must route nothing")
+        brief = dispatched(provider_task, env=ok_env)
+        code, out = invoke(task(brief), ok_env)
+        require(code == 0 and '"decision": "block"' not in out, out)
+        # Negative control: the same brief without the provider no longer matches.
+        code, out = invoke(task(brief))
+        require(code == 0 and '"decision": "block"' in out and "does not match" in out, out)
+
+        # Default manifest location under the user's home, used when the env is unset.
+        home = root / "home"
+        (home / ".claude").mkdir(parents=True)
+        home_env = {k: v for k, v in os.environ.items() if k != ROUTE_PROVIDERS_ENV}
+        home_env.update({"HOME": str(home), "USERPROFILE": str(home)})
+        require(render(provider_task, env=home_env)["selected_skills"] == [], "no default manifest yet")
+        (home / ".claude" / "skill-route-providers.json").write_text(
+            json.dumps({"providers": [str(root / "provider.py")]}), encoding="utf-8")
+        require(render(provider_task, env=home_env)["selected_skills"] == ["example-local-skill"],
+                "default manifest must be read")
+
+        for name in ("missing", "broken", "garbage", "badshape", "notlist"):
+            env = provider_env(name)
+            result = subprocess.run(
+                [sys.executable, str(HOOK), "--task", provider_task, "--profile", "claude"],
+                text=True, capture_output=True, encoding="utf-8", env=env,
+            )
+            require(result.returncode == 2 and "route provider" in result.stderr, f"{name}: {result.stderr}")
+            code, out = invoke(task(provider_task), env)
+            require(code == 0 and '"decision": "block"' in out and "Skill routing is broken" in out, f"{name}: {out}")
 
 
 def main() -> int:
@@ -247,6 +328,8 @@ This is quoted data:
 
     code, out = invoke(task(no_route_task))
     require(code == 0 and '"decision": "block"' in out and "epistemic-challenge" not in out, out)
+
+    route_provider_cases()
 
     print("test_agent_skill_contract: OK")
     return 0
