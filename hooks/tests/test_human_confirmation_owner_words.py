@@ -96,6 +96,21 @@ class OwnerWords(unittest.TestCase):
                                ("/srv/a/b/стоп/y.bin", "удали /srv/a/b/стоп/y.bin"),
                                ("D:/w/Не-трогать/x.bin", "удали D:\\w\\Не-трогать\\x.bin")):
             self.assertFalse(self.ok(f"rm {target}", prompt), prompt)
+        # third review PR 136: a negation split from the path by a non-path character, a Russian word glued to
+        # Latin letters, and invisible characters inside «не»
+        for target, prompt in (("/srv/a/b/model.bin", "удали /srv/a/b/model.bin:don't"),
+                               ("/srv/a/b/model.bin", "удали /srv/a/b/model.bin:never"),
+                               ("/srv/a/b/model.bin", "удали /srv/a/b/model.bin=no"),
+                               ("/srv/a/b/x-don", "удали /srv/a/b/x-don't"),
+                               ("/srv/a/b/yнет", "удали /srv/a/b/yнет"),
+                               ("/srv/a/b/model.bin", "удали /srv/a/b/model.bin\nне\u200bудаляй"),
+                               ("/srv/a/b/model.bin", "удали /srv/a/b/model.bin\nн\u0301е удаляй"),
+                               ("/srv/a/b/model.bin", "удали /srv/a/b/model.bin\n\u2060keep")):
+            self.assertFalse(self.ok(f"rm {target}", prompt), prompt)
+        # quoted and back-quoted paths, a path followed by a comma
+        for prompt in (f"удали '{KEEP}'", f"удали `{KEEP}`", f'удали "{KEEP}"', f"удали {KEEP}, спасибо"):
+            self.assertTrue(self.ok(RM_KEEP, prompt), prompt)
+        self.assertTrue(self.ok("rm D:/Codex+Code/runs/old-keep/x.bin", "удали D:\\Codex+Code\\runs\\old-keep\\x.bin"))
         # Cyrillic names without a refusal word and English words stay names
         for target in ("/srv/a/b/нейросеть-keep/x.bin", "/srv/a/b/no-cache/x.bin", "/srv/a/b/never-used/x.bin"):
             self.assertTrue(self.ok(f"rm {target}", f"удали {target}"), target)

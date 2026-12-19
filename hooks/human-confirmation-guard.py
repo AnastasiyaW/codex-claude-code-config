@@ -70,6 +70,7 @@ import re
 import shlex
 import stat
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -930,14 +931,19 @@ def decide(cmd: str) -> tuple[bool, str | None]:
 # text widening scope, "remove X from file", crash-on-malformed transcript.
 # ---------------------------------------------------------------------------
 # Owner 2026-12-19 (her pasted «удали\n/…/input-fresh-keep» was read as «keep»): a word inside an
-# absolute path is part of a name, not her wording. One token of path characters only: no spaces, no «?»,
-# no `,;—()«»!`, so «удали /x?» still asks, «удали /x,не трогай /y» still refuses (review PR 136) and a path
-# with spaces or brackets leaves its words in (fail closed); `и/или`, `keep/delete` are not paths.
-PATH_TOKEN = re.compile(r"(?<![\w.:/\\~-])(?:[A-Za-z]:[\\/]|~[\\/]|/)[\w.\-+~@#%=/\\:]*")
-# Second review PR 136: «удали /srv/y.не трогай», «/srv/y-нет» glue her negation into the token. A Russian
-# refusal word as a whole word of a path is still read as hers (fail closed: a folder named «не-трогать»
-# needs another wording); English words such as keep / no stay names (`input-fresh-keep`, `no-cache`).
-PATH_NEGATION = re.compile(r"\b(?:не|нет|ни|нельзя|оставь\w*|погоди|подожди|стоп)\b", re.IGNORECASE)
+# absolute path is part of a name, not her wording. A token holds path characters only (letters, digits,
+# `. _ - + ~ @ # %`, slashes) and must end at a space, the end, or `,;!?)]»"` and a quote not followed by a
+# letter; a token glued to anything else (`:don't`, `=no`, `—нет`, `(keep)`) is not taken and its words
+# stay hers (reviews PR 136). So «удали /x?» still asks, «удали /x,не трогай /y» still refuses, a path with
+# spaces or brackets leaves its words in (fail closed), and `и/или`, `keep/delete` are not paths.
+PATH_TOKEN = re.compile(r"(?<![\w.:/\\~-])(?:[A-Za-z]:[\\/]|~[\\/]|/)[\w.\-+~@#%/\\]*"
+                        r"(?=$|\s|[,;!?)\]»\"`]|['’](?!\w))")
+# Second and third review PR 136: «удали /srv/y.не трогай», «/srv/y-нет», «/srv/yнет» glue her negation into
+# the token. A Russian refusal word not inside a longer Russian word (so «нейросеть» is a name) is read as
+# hers (fail closed: a folder named «не-трогать» needs another wording); English words such as keep / no
+# joined by `- _ . +` stay names (`input-fresh-keep`, `no-cache`).
+PATH_NEGATION = re.compile(r"(?<![а-яё])(?:не|нет|ни|нельзя|остав\w*|погоди|подожди|стоп)(?![а-яё])",
+                           re.IGNORECASE)
 
 
 class _OwnWords:
@@ -1988,7 +1994,15 @@ FULLWIDTH_ASCII = {c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}
 
 def _human_text(e) -> str | None:
     text = _human_text_raw(e)
-    return text.translate(FULLWIDTH_ASCII) if text is not None else None
+    return _plain_letters(text.translate(FULLWIDTH_ASCII)) if text is not None else None
+
+
+def _plain_letters(text: str) -> str:
+    """Third review PR 136: «не\u200bудаляй» and a combining mark inside «не» hid a negation. Her text is read
+    NFC-composed, a format character (zero-width, bidi) as a space (it separates words to the eye) and without
+    leftover combining marks."""
+    text = unicodedata.normalize("NFC", text)
+    return "".join(" " if unicodedata.category(c) == "Cf" else c for c in text if unicodedata.category(c) != "Mn")
 
 
 def _human_text_raw(e) -> str | None:
