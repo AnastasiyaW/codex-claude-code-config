@@ -23,6 +23,23 @@ to the global `pre-push` itself. Copy the chain file unchanged; it runs the glob
 refuses the push when the global hook is missing. Any edit, even a comment or an extra `exit`,
 makes the push block: deciding "does this script call the scan" by parsing shell was bypassable.
 
+## Who gives the semantic verdict
+
+The pattern check runs first and always. Then one reviewer reads the whole push, in this order:
+
+1. Claude, every configured account.
+2. Gemini, when no Claude account gave a verdict.
+3. An open model on your own server, only when Gemini answered that its quota is reached. The command
+   and the model name live in `own_model` of the private fallback file; without them the step gives
+   no verdict.
+
+A BLOCK is final. An error, a timeout or an unclear reply is "no verdict" and the push is refused.
+The own model reads the push in pieces of 20 000 characters, the size it was measured with (2026-12-22:
+41 of 41 clean pieces passed, 48 of 48 planted leaks of 12 kinds were blocked).
+Each piece repeats the last 1 000 characters of the one before it, so a value up to that length is seen
+whole; the pattern check reads the whole text. Every piece needs its own SAFE; a
+cut answer, another model or a full context window counts as no verdict.
+
 ## Not covered (residual risk)
 
 - Interpreters and script files: `python -c` that assembles the command from string pieces,

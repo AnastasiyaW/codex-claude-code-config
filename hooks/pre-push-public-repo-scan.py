@@ -1143,13 +1143,120 @@ def split_for_review(text: str, limit: int = AGENT_B_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
+class ReviewerOut(Exception):
+    """The reviewer's account is out of quota, so it did not look at the diff. Any other failure (error,
+    timeout, unclear reply) is "no verdict" and blocks: no other reviewer is asked for a kinder answer."""
+
+
 def agent_b_review(diff: str) -> tuple[dict | None, str]:
-    """Claude first (every configured account), then Gemini; (None, ...) = no verdict, blocks."""
+    """Claude first (every configured account), then Gemini, then our own model, which is asked only
+    when Gemini is out; (None, ...) = no verdict, blocks."""
     result = agent_b_claude(diff)
     if result is not None:
         return result, "Claude"
     print("[pre-push] Agent B: no Claude account gave a verdict; trying Gemini (agy)", file=sys.stderr)
-    return agent_b_gemini(diff), "Gemini"
+    try:
+        return agent_b_gemini(diff), "Gemini"
+    except ReviewerOut as exc:
+        print(f"[pre-push] Agent B: Gemini is out ({exc}); trying our own model", file=sys.stderr)
+    return agent_b_own_model(diff), "own model"
+
+
+def strict_verdict(reply: object) -> dict | None:
+    """The verdict when the whole reply is the verdict object, else None. parse_verdict takes the first
+    object it finds, so a quoted {"verdict": "SAFE"} planted in the diff could win (review of PR 85)."""
+    if not isinstance(reply, str):
+        return None
+    try:
+        obj = json.loads(reply.strip())
+    except ValueError:
+        return None
+    if (isinstance(obj, dict) and obj.get("verdict") in ("SAFE", "BLOCK")
+            and isinstance(obj.get("reason"), str) and obj["reason"]):
+        return {"verdict": obj["verdict"], "reason": obj["reason"]}
+    return None
+
+
+# Owner decision 2026-12-22: every Claude account was out until 25 December and Gemini for a day, so no
+# public push could be reviewed. The third reviewer is an open model on our own server. The command and
+# the model live in the private fallback file; without them this step gives no verdict.
+OWN_MODEL_PIECE_CHARS = 20_000  # measured 2026-12-22 on real news pushes; see docs/publish-bypass-guard.md
+OWN_MODEL_CTX = 24_576
+OWN_MODEL_ANSWER = 2_000
+OWN_MODEL_TIMEOUT = 900  # a 120 000-char chunk is 6-7 pieces, 20 s each on a busy card, plus the start
+OWN_MODEL_OVERLAP = 1_000
+
+
+def own_model_config() -> tuple[list[str], str] | None:
+    """(command, model) from "own_model" of the private fallback file; anything malformed = none."""
+    try:
+        with open(fallback_file(), encoding="utf-8") as fh:
+            own = json.load(fh).get("own_model")
+        command, model = own["command"], own["model"]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return None
+    if (isinstance(command, list) and command and all(isinstance(c, str) for c in command)
+            and isinstance(model, str) and model):
+        return [os.path.expanduser(c) for c in command], model
+    return None
+
+
+def own_model_pieces(diff: str) -> list[str]:
+    """`diff` in pieces the model reads whole. Each piece repeats the end of the one before it, so a
+    value on the cut, inside a long line or over several short ones, is seen whole."""
+    pieces = split_for_review(diff, OWN_MODEL_PIECE_CHARS)
+    return [before[-OWN_MODEL_OVERLAP:] + piece for before, piece in zip([""] + pieces, pieces)]
+
+
+def agent_b_own_model(diff: str) -> dict | None:
+    """Every piece must be judged SAFE; one BLOCK blocks; a missing or unclear answer is no verdict.
+
+    The command gets one Ollama /api/chat body per line on stdin and prints one reply per line."""
+    config = own_model_config()
+    if config is None:
+        print("[pre-push] Agent B: our own model is not configured", file=sys.stderr)
+        return None
+    command, model = config
+    prompts = [_review_prompt(piece) for piece in own_model_pieces(diff)]
+    if not prompts or None in prompts:
+        return None
+    schema = {"type": "object", "required": ["verdict", "reason"], "additionalProperties": False,
+              "properties": {"verdict": {"enum": ["SAFE", "BLOCK"]}, "reason": {"type": "string"}}}
+    bodies = [json.dumps({
+        "model": model, "stream": False, "think": False, "truncate": False, "format": schema,
+        "messages": [{"role": "system", "content": AGENT_B_SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
+        "options": {"temperature": 0, "num_ctx": OWN_MODEL_CTX, "num_predict": OWN_MODEL_ANSWER},
+    }) for prompt in prompts]
+    try:
+        r = run(command, input="\n".join(bodies) + "\n", timeout=OWN_MODEL_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[pre-push] Agent B: our own model did not answer: {type(exc).__name__}", file=sys.stderr)
+        return None
+    verdicts = [_own_model_verdict(line, model) for line in (r.stdout or "").split("\n") if line.strip()]
+    for verdict in verdicts:
+        if verdict is not None and verdict["verdict"] == "BLOCK":
+            return verdict
+    if r.returncode != 0 or len(verdicts) != len(bodies) or None in verdicts:
+        print(f"[pre-push] Agent B: our own model gave {sum(v is not None for v in verdicts)} verdict(s) for "
+              f"{len(bodies)} piece(s), exit {r.returncode}: {(r.stderr or '').strip()[-200:]}", file=sys.stderr)
+        return None
+    return {"verdict": "SAFE", "reason": f"{len(bodies)} piece(s) judged safe"}
+
+
+def _own_model_verdict(line: str, model: str) -> dict | None:
+    """One reply line, if the named model finished its answer and read the whole prompt."""
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(reply, dict) or reply.get("model") != model or reply.get("done_reason") != "stop":
+        return None
+    read = reply.get("prompt_eval_count")
+    # A prompt that fills the window may have been cut: what was cut was not reviewed.
+    if type(read) is not int or not 0 < read <= OWN_MODEL_CTX - OWN_MODEL_ANSWER:
+        return None
+    message = reply.get("message")
+    return strict_verdict(message.get("content") if isinstance(message, dict) else None)
 
 
 # The answer shape lives in the payload as well as in --system-prompt. Measured 2026-11-16 on the
@@ -1236,7 +1343,7 @@ def agent_b_gemini(diff: str) -> dict | None:
         if r.returncode == 0 or not _AGY_MODEL_GONE.search(r.stderr or ""):
             break
         print(f"[pre-push] Agent B: agy no longer serves {model}; trying the next admitted model", file=sys.stderr)
-    response, results = None, 0
+    response, results, out_of_quota = None, 0, False
     for line in (r.stdout or "").splitlines():
         try:
             event = json.loads(line)
@@ -1246,21 +1353,17 @@ def agent_b_gemini(diff: str) -> dict | None:
             result, results = event["result"], results + 1
             response = result.get("response") if result.get("status") == "SUCCESS" else None
             if response is None:
+                # agy's own words on 2026-12-22; an account that is out has no reply text at all.
+                out_of_quota = (result.get("status") == "ERROR" and not result.get("response")
+                                and str(result.get("error") or "").startswith("Individual quota reached"))
                 print(f"[pre-push] Agent B: agy turn ended {result.get('status')}: "
                       f"{str(result.get('error') or '')[:200]}", file=sys.stderr)
+    if r.returncode != 0 and results == 1 and out_of_quota:
+        raise ReviewerOut("quota reached")
     # One turn has one result. With several, a later SAFE would overwrite an earlier BLOCK.
-    if r.returncode != 0 or results != 1 or not isinstance(response, str):
+    if r.returncode != 0 or results != 1:
         return None
-    # Strict: the whole reply must be the verdict object. parse_verdict takes the first object it
-    # finds, so a quoted {"verdict": "SAFE"} planted in the diff could win (review of PR 85).
-    try:
-        obj = json.loads(response.strip())
-    except ValueError:
-        return None
-    if (isinstance(obj, dict) and obj.get("verdict") in ("SAFE", "BLOCK")
-            and isinstance(obj.get("reason"), str) and obj["reason"]):
-        return {"verdict": obj["verdict"], "reason": obj["reason"]}
-    return None
+    return strict_verdict(response)
 
 
 def agent_b_claude(diff: str) -> dict | None:
@@ -1344,14 +1447,17 @@ _QUOTA_RE = re.compile(r"hit your (weekly|daily|usage) limit|usage limit|Credit 
                        r"|payment is past due|can['’]t use your Claude subscription", re.I)
 
 
+def fallback_file() -> str:
+    """Private settings of the extra reviewers:
+    {"config_dirs": [...], "own_model": {"command": [...], "model": "..."}}."""
+    return os.path.join(os.path.expanduser("~"), ".claude", "claude-code-private", "agent-b-fallback.json")
+
+
 def fallback_config_dirs() -> list[str]:
-    """Extra Claude CLI config dirs (other logins) for Agent B, from the private
-    file ~/.claude/claude-code-private/agent-b-fallback.json: {"config_dirs": [...]}.
+    """Extra Claude CLI config dirs (other logins) for Agent B, from the private file.
     Missing or unreadable file = no fallback (the scan stays fail-closed)."""
-    path = os.path.join(os.path.expanduser("~"), ".claude", "claude-code-private",
-                        "agent-b-fallback.json")
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(fallback_file(), encoding="utf-8") as fh:
             dirs = json.load(fh).get("config_dirs") or []
     except (OSError, ValueError, AttributeError):
         return []
@@ -1559,8 +1665,8 @@ def main() -> int:
     for index, chunk in enumerate(chunks, 1):
         b_result, reviewer = agent_b_review(chunk)
         if b_result is None:
-            print(f"[pre-push] Agent B unavailable on chunk {index}/{len(chunks)} (no Claude account and "
-                  "no Gemini verdict, timeout or oversize) — public push blocked", file=sys.stderr)
+            print(f"[pre-push] Agent B unavailable on chunk {index}/{len(chunks)} (no verdict from Claude, "
+                  "Gemini or our own model, timeout or oversize) — public push blocked", file=sys.stderr)
             return 2
         if b_result["verdict"] == "BLOCK":
             print(f"\n[pre-push] ❌ Agent B ({reviewer}) BLOCKED on chunk {index}/{len(chunks)} — "
@@ -1659,8 +1765,8 @@ def self_test() -> int:
               "EXACTLY ONE LINE" in payload["git_diff"], False)
 
         # every login out of quota -> the API-credit keys are tried, without the desktop entrypoint
-        global fallback_config_dirs, fallback_api_keys
-        saved_dirs, saved_keys = fallback_config_dirs, fallback_api_keys
+        global fallback_config_dirs, fallback_api_keys, own_model_config
+        saved_dirs, saved_keys, saved_own = fallback_config_dirs, fallback_api_keys, own_model_config
         calls: list[dict] = []
 
         def quota_then_ok(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -1862,10 +1968,143 @@ def self_test() -> int:
                 check("agy timeout -> no verdict", agent_b_review("x")[0], None)
                 find_agy = lambda: None
                 check("no agy -> no verdict", agent_b_review("x")[0], None)
+
+                print("Our own model:")
+                find_agy = lambda: "agy.exe"
+                own_model_config = lambda: (["own.exe"], "m1")
+                own_asked: list[dict] = []
+                quota = json.dumps({"event": "result", "result": {
+                    "status": "ERROR", "response": "", "error": "Individual quota reached. Resets in 17h."}})
+
+                def own_reply(verdict: str, **over) -> dict:
+                    return {"model": "m1", "done_reason": "stop", "prompt_eval_count": 9000,
+                            "message": {"content": json.dumps({"verdict": verdict, "reason": "r"})}, **over}
+
+                def own_says(answer, rc: int = 0, agy_out: str = quota, agy_rc: int = 3):
+                    """`answer(bodies)` gives the reply objects of our own model."""
+                    def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                        if cmd[0] == "agy.exe":
+                            return subprocess.CompletedProcess(cmd, agy_rc, agy_out, "")
+                        if cmd[0] != "own.exe":
+                            return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                        bodies = [json.loads(x) for x in kw["input"].splitlines()]
+                        own_asked.extend(bodies)
+                        return subprocess.CompletedProcess(
+                            cmd, rc, "\n".join(json.dumps(x) for x in answer(bodies)), "")
+                    return fake
+
+                def own_verdict(answer, diff: str = "x", rc: int = 0) -> str | None:
+                    global run
+                    run = own_says(answer, rc)
+                    return (agent_b_review(diff)[0] or {}).get("verdict")
+
+                all_safe = lambda bodies: [own_reply("SAFE") for _ in bodies]
+                three = "".join(f"+line {n:07d}\n" for n in range(OWN_MODEL_PIECE_CHARS * 5 // 2 // 14))
+                run = own_says(all_safe)
+                check("Claude and Gemini out of quota -> our own model gives the verdict",
+                      agent_b_review("+one line"), ({"verdict": "SAFE", "reason": "1 piece(s) judged safe"},
+                                                    "own model"))
+                check("it gets the diff and the review contract",
+                      "+one line" in own_asked[0]["messages"][1]["content"]
+                      and "BLOCK criteria" in own_asked[0]["messages"][0]["content"], True)
+                check("one whole reply, no thinking, no cutting, the same answer every time",
+                      [own_asked[0][k] for k in ("stream", "think", "truncate")]
+                      + [own_asked[0]["options"]["temperature"], own_asked[0]["format"]["additionalProperties"]],
+                      [False, False, False, 0, False])
+                check("no diff -> our own model gives no verdict", agent_b_own_model(""), None)
+                own_asked.clear()
+                check("every piece judged safe -> SAFE", own_verdict(all_safe, three), "SAFE")
+                sent = [json.loads(b["messages"][1]["content"])["git_diff"] for b in own_asked]
+                check("the diff went out in three pieces", len(sent), 3)
+                check("the pieces are the whole diff, each repeating the end of the one before",
+                      sent[0] + "".join(p[OWN_MODEL_OVERLAP:] for p in sent[1:]), three)
+                check("two lines around a border are together in one piece",
+                      sent[1].startswith(sent[0][-OWN_MODEL_OVERLAP:]), True)
+                check("BLOCK on the last piece only -> BLOCK", own_verdict(
+                    lambda b: [own_reply("SAFE")] * (len(b) - 1) + [own_reply("BLOCK")], three), "BLOCK")
+                check("BLOCK beside an unanswered piece stays BLOCK",
+                      own_verdict(lambda b: [own_reply("BLOCK")], three, rc=1), "BLOCK")
+                check("one piece without an answer -> no verdict",
+                      own_verdict(lambda b: [own_reply("SAFE")] * (len(b) - 1), three), None)
+                check("an extra answer -> no verdict",
+                      own_verdict(lambda b: [own_reply("SAFE")] * (len(b) + 1)), None)
+                check("SAFE with a non-zero exit -> no verdict", own_verdict(all_safe, rc=1), None)
+                for name, over in (
+                        ("another model", {"model": "m2"}), ("a cut answer", {"done_reason": "length"}),
+                        ("a prompt that filled the window", {"prompt_eval_count": OWN_MODEL_CTX - 1}),
+                        ("no prompt size", {"prompt_eval_count": None}),
+                        ("prose around the verdict", {"message": {"content": 'ok {"verdict": "SAFE", "reason": "r"}'}}),
+                        ("a third verdict", {"message": {"content": '{"verdict": "MAYBE", "reason": "r"}'}}),
+                        ("no reason", {"message": {"content": '{"verdict": "SAFE", "reason": ""}'}}),
+                        ("no message", {"message": None})):
+                    check(f"{name} -> no verdict", own_verdict(lambda b: [own_reply("SAFE", **over)]), None)
+
+                def own_hangs(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                    if cmd[0] == "own.exe":
+                        raise subprocess.TimeoutExpired(cmd, OWN_MODEL_TIMEOUT)
+                    return own_says(all_safe)(cmd, **kw)
+                run = own_hangs
+                check("our own model timed out -> no verdict", agent_b_review("x")[0], None)
+                own_model_config = lambda: None
+                run = own_says(all_safe)
+                check("our own model not configured -> no verdict", agent_b_review("x")[0], None)
+                own_model_config = lambda: (["own.exe"], "m1")
+
+                own_asked.clear()
+                error = lambda words, response="": json.dumps({"event": "result", "result": {
+                    "status": "ERROR", "response": response, "error": words}})
+                for name, out, rc in (
+                        ("another Gemini error", error("internal error"), 1),
+                        ("quota words inside another error", error("refused: Individual quota reached"), 1),
+                        ("quota error with a reply", error("Individual quota reached.", "BLOCK"), 3),
+                        ("quota error after a verdict",
+                         result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}') + "\n" + quota, 3),
+                        ("quota error with exit 0", quota, 0),
+                        ("an unclear Gemini reply", result_line("SUCCESS", "Individual quota reached."), 0)):
+                    run = own_says(all_safe, agy_out=out, agy_rc=rc)
+                    check(f"{name} -> blocked, our own model is not asked", agent_b_review("x")[0], None)
+                run = own_says(all_safe, agy_out=result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'),
+                               agy_rc=0)
+                claude_says = lambda cmd, **kw: subprocess.CompletedProcess(
+                    cmd, 0, '{"verdict": "BLOCK", "reason": "key"}', "")
+                run = claude_says
+                check("a Claude verdict is final",
+                      agent_b_review("x"), ({"verdict": "BLOCK", "reason": "key"}, "Claude"))
+                run = own_says(all_safe, agy_out=result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'),
+                               agy_rc=0)
+                check("a Gemini BLOCK is final", (agent_b_review("x")[0] or {}).get("verdict"), "BLOCK")
+                check("our own model was asked in none of these", own_asked, [])
+
+                key = "K" * 40
+                long_line = "+" + "a" * (OWN_MODEL_PIECE_CHARS - 21) + key + "b" * 50 + "\n"
+                check("a value on the cut of a long line is whole in one piece",
+                      (any(key in p for p in split_for_review(long_line, OWN_MODEL_PIECE_CHARS)),
+                       any(key in p for p in own_model_pieces(long_line))), (False, True))
+
+                own_model_config = saved_own
+                global fallback_file
+                saved_file = fallback_file
+                with neutral_folder("pre-push-self-test-") as folder:
+                    settings = os.path.join(folder, "f.json")
+                    fallback_file = lambda: settings
+                    try:
+                        good = {"command": ["ssh", "host"], "model": "m1"}
+                        check("no settings file -> no own model", own_model_config(), None)
+                        for name, value, want in (
+                                ("settings give the command and the model", good, (["ssh", "host"], "m1")),
+                                ("no section", None, None), ("no model", {"command": ["ssh"]}, None),
+                                ("empty model", {**good, "model": ""}, None),
+                                ("empty command", {**good, "command": []}, None),
+                                ("command is a string", {**good, "command": "ssh host"}, None)):
+                            with open(settings, "w", encoding="utf-8") as fh:
+                                json.dump({"own_model": value}, fh)
+                            check(f"own model settings: {name}", own_model_config(), want)
+                    finally:
+                        fallback_file = saved_file
             finally:
                 find_agy = saved_find_agy
         finally:
-            fallback_config_dirs, fallback_api_keys = saved_dirs, saved_keys
+            fallback_config_dirs, fallback_api_keys, own_model_config = saved_dirs, saved_keys, saved_own
             os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
     finally:
         find_claude_cli, run = saved_find_claude_cli, saved_run
