@@ -40,6 +40,11 @@ Each piece repeats the last 1 000 characters of the one before it, so a value up
 whole; the pattern check reads the whole text. Every piece needs its own SAFE; a
 cut answer, another model or a full context window counts as no verdict.
 
+Record numbers of the public news feed (`n-` and 10 hex digits) that a published commit under this push
+already holds are shown to the reviewer as `<published-id>`. The lookup asks only commits reachable from what
+the push target advertises. A new number, a longer value and a failed lookup are shown as they are. The
+pattern check reads the original text.
+
 ## Not covered (residual risk)
 
 - Interpreters and script files: `python -c` that assembles the command from string pieces,

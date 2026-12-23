@@ -97,6 +97,78 @@ class Repo:
         return self.git("rev-parse", "HEAD")
 
 
+class PublishedRecordNumberTests(unittest.TestCase):
+    """Owner 2026-12-23: a news number the public repository already holds is not a key."""
+    OLD, NEW = "n-" + "b720d98f32", "n-" + "0a1b2c3d4e"
+
+    def scan(self, line: str, published: str | None = None, spoil=None):
+        """Exit code and everything the reviewer was shown for a push that adds `line`."""
+        seen: list[str] = []
+
+        def reviewer(chunk):
+            seen.append(chunk)
+            return {"verdict": "SAFE", "reason": "fixture"}, "fixture"
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            repo = Repo(Path(td))
+            (repo.work / "sub").mkdir()
+            (repo.work / "index.json").write_text(published or self.OLD, encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "c1")
+            repo.git("push", "-q", "origin", "main")
+            (repo.work / "sub" / "new.json").write_text(line + "\n", encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "c2")
+            if spoil:
+                spoil(repo)
+            sha = repo.git("rev-parse", "HEAD").strip()
+            here = os.getcwd()
+            os.chdir(repo.work / "sub")
+            try:
+                with patch.object(MODULE, "repo_is_public", return_value=True), \
+                        patch.object(MODULE, "parse_github_slug", return_value=("o", "r")), \
+                        patch.object(MODULE, "pushed_material_problems", return_value=None), \
+                        patch.object(MODULE, "agent_b_review", side_effect=reviewer), \
+                        patch.object(sys, "argv", ["scan", "origin", str(repo.bare)]), \
+                        patch.object(sys, "stdin", io.StringIO(f"refs/heads/x {sha} refs/heads/x {ZERO}\n")), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    code = MODULE.main()
+            finally:
+                os.chdir(here)
+        return code, "".join(seen)
+
+    def test_a_published_number_is_shown_as_a_placeholder(self):
+        code, seen = self.scan(f'"id": "{self.OLD}"')
+        self.assertEqual(code, 0)
+        self.assertIn('"id": "<published-id>"', seen)
+        self.assertNotIn(self.OLD, seen)
+
+    def test_a_new_number_is_still_judged(self):
+        self.assertIn(self.NEW, self.scan(f'"id": "{self.NEW}"')[1])
+
+    def test_only_the_whole_number_is_replaced(self):
+        for value in (self.OLD + "ff", "x" + self.OLD, self.OLD + "-rest", self.OLD[2:]):
+            with self.subTest(value=value):
+                self.assertIn(value, self.scan(f'"id": "{value}"')[1])
+
+    def test_a_number_inside_a_longer_published_value_does_not_count(self):
+        self.assertIn(self.OLD, self.scan(f'"id": "{self.OLD}"', published=self.OLD + "ff " + "x" + self.OLD)[1])
+
+    def test_a_number_known_only_locally_is_still_judged(self):
+        def local_only(repo):
+            repo.git("branch", "other")
+            repo.git("update-ref", "refs/remotes/origin/other", "HEAD")
+        self.assertIn(self.NEW, self.scan(f'"id": "{self.NEW}"', spoil=local_only)[1])
+
+    def test_a_failed_lookup_shows_the_number(self):
+        with patch.object(MODULE.subprocess, "run", side_effect=OSError("no git")):
+            self.assertEqual(MODULE.published_record_ids(self.OLD, ["HEAD"]), frozenset())
+
+    def test_a_key_next_to_a_published_number_is_blocked_by_the_pattern_check(self):
+        code, seen = self.scan(f'"id": "{self.OLD}", "k": "{KEY}"')
+        self.assertEqual((code, seen), (1, ""))
+
+
 class ScanHardeningTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)

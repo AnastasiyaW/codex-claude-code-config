@@ -431,6 +431,7 @@ def _png_text_chunks(data: bytes) -> list[str]:
 class PushMaterial:
     text: str           # normalized unified-diff document: commit/tag messages + per-commit patches
     findings: list      # Finding objects already established (binary bytes, structure)
+    published_ids: frozenset = frozenset()  # record numbers of `text` that the target already publishes
 
 
 def _message_section(label: str, lines: list[str]) -> list[str]:
@@ -555,6 +556,35 @@ def _commit_header_lines(sha: str, own: str, findings: list) -> list[str]:
     return out
 
 
+# A record number of our public news feed: "n-" and 10 hex digits (40 bits). Owner 2026-12-23: do not take
+# the numbers of published news for keys; the own model refused a translation batch over two of them.
+RECORD_ID = re.compile(r"(?<![A-Za-z0-9_-])n-[0-9a-f]{10}(?![A-Za-z0-9_-])")
+PUBLISHED_BASES = 8  # simplification: 5 s per tree of the news feed; numbers only in later bases stay judged
+
+
+def published_record_ids(text: str, bases: list[str]) -> frozenset:
+    """The record numbers of `text` that a file of an already published commit holds. A failed lookup
+    knows no number, so the reviewer sees and judges every one."""
+    wanted = set(RECORD_ID.findall(text))
+    known: set[str] = set()
+    for base in bases[:PUBLISHED_BASES]:
+        if wanted <= known:
+            break
+        try:
+            r = subprocess.run(["git", "--no-replace-objects", "grep", "--no-color", "--no-recurse-submodules",
+                                "-I", "-h", "-o", "-w", "-E", "n-[0-9a-f]{10}", base, "--", ":/"],
+                               stdin=subprocess.DEVNULL, capture_output=True, env=_git_env(), timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:  # 1 = no such number in this tree
+            known |= wanted & set(RECORD_ID.findall(r.stdout.decode("utf-8", "replace")))
+    return frozenset(known)
+
+
+def mask_published_ids(text: str, published: frozenset) -> str:
+    return RECORD_ID.sub(lambda m: "<published-id>" if m.group(0) in published else m.group(0), text)
+
+
 def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
     """Everything this push would publish that the target does not already have.
 
@@ -586,6 +616,7 @@ def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
     have = set(_object_info(advertised))  # only locally present ids can bound a walk
     own = own_email()
     commit_tips: list[str] = []
+    bases: list[str] = []
     for sha, ref in tips:
         obj = sha
         for _ in range(64):
@@ -618,6 +649,9 @@ def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
     if commit_tips:
         revs_only = ("\n".join(commit_tips + ["^" + s for s in sorted(have)]) + "\n").encode()
         commits = git_bytes(["rev-list", "--stdin"], revs_only).decode().split()
+        # Boundary commits are reachable from what the target advertises, so all their files are published.
+        bases = [line[1:] for line in git_bytes(["rev-list", "--boundary", "--stdin"], revs_only).decode().split()
+                 if line.startswith("-")]
         for sha in commits:
             doc += _message_section(f"commit-header {sha}", _commit_header_lines(sha, own, findings))
         import secrets as _secrets
@@ -694,7 +728,8 @@ def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
                 doc.append(line)
             elif not skipping:
                 doc.append(line)
-    return PushMaterial("\n".join(doc), findings)
+    text = "\n".join(doc)
+    return PushMaterial(text, findings, published_record_ids(text, bases))
 
 
 def pushed_material_problems(push_lines: list[str], remote_name: str = "origin") -> list[str] | None:
@@ -1033,6 +1068,8 @@ A `<hex-digest-40>` or `<hex-digest-64>` placeholder replaced a git SHA or SHA-2
 that its line labels as a hash; it is not a credential.
 An `<own-address>` placeholder is what this scan put in place of the pusher's own email
 address; the placeholder is not a leak. Every address that is written out is still judged.
+A `<published-id>` placeholder replaced a public record number that this public repository already
+holds; the placeholder is not a credential. Everything around it is still judged.
 
 ALLOW criteria (all must hold):
 - Only generic code, docs, config templates with placeholder values
@@ -1659,7 +1696,10 @@ def main() -> int:
         return 1
 
     # --- Agent B --- (every chunk reviewed, or the push is blocked)
-    chunks = split_for_review(material.text)
+    if material.published_ids:
+        print(f"[pre-push] Agent B: {len(material.published_ids)} record number(s) already in the public repository "
+              "shown to the reviewer as <published-id>", file=sys.stderr)
+    chunks = split_for_review(mask_published_ids(material.text, material.published_ids))
     if len(chunks) > AGENT_B_MAX_CHUNKS:
         print(f"[pre-push] push is {len(material.text)} chars = {len(chunks)} review chunks, over the "
               f"limit of {AGENT_B_MAX_CHUNKS}; the semantic reviewer cannot see all of it — public push "
