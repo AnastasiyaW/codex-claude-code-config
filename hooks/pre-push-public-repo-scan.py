@@ -1146,9 +1146,8 @@ def split_for_review(text: str, limit: int = AGENT_B_CHUNK_CHARS) -> list[str]:
 
 
 class ReviewerOut(Exception):
-    """Our own model gave no word about the diff: not configured, not reachable or no reply in time.
-    A reply that is unclear or incomplete is "no verdict" and blocks: no other reviewer is asked for a
-    kinder answer."""
+    """Our own model did not start on the diff: not configured or not reachable. A timeout, an unclear or
+    an incomplete reply is "no verdict" and blocks: no other reviewer is asked for a kinder answer."""
 
 
 def agent_b_review(diff: str) -> tuple[dict | None, str]:
@@ -1216,7 +1215,8 @@ def own_model_pieces(diff: str) -> list[str]:
 
 def agent_b_own_model(diff: str) -> dict | None:
     """Every piece must be judged SAFE; one BLOCK blocks; a missing or unclear answer is no verdict.
-    ReviewerOut when the model said nothing at all.
+    ReviewerOut when the model did not start. The command must flush every reply line, so a BLOCK
+    given before a dropped connection is in the output.
 
     The command gets one Ollama /api/chat body per line on stdin and prints one reply per line."""
     config = own_model_config()
@@ -1235,11 +1235,11 @@ def agent_b_own_model(diff: str) -> dict | None:
     }) for prompt in prompts]
     try:
         r = run(command, input="\n".join(bodies) + "\n", timeout=OWN_MODEL_TIMEOUT)
-    except (OSError, subprocess.SubprocessError) as exc:
-        if getattr(exc, "output", None):  # part of the answer came; it may hold a BLOCK
-            print("[pre-push] Agent B: our own model did not finish its answer", file=sys.stderr)
-            return None
+    except OSError as exc:
         raise ReviewerOut(type(exc).__name__) from exc
+    except subprocess.SubprocessError as exc:  # it was reading the diff; a BLOCK may be lost with the rest
+        print(f"[pre-push] Agent B: our own model did not finish: {type(exc).__name__}", file=sys.stderr)
+        return None
     if r.returncode != 0 and not (r.stdout or "").strip():
         raise ReviewerOut(f"exit {r.returncode}: {(r.stderr or '').strip()[-200:]}")
     verdicts = [_own_model_verdict(line, model) for line in (r.stdout or "").split("\n") if line.strip()]
@@ -2049,18 +2049,18 @@ def self_test() -> int:
                 check("exit 0 without an answer -> no verdict", own_verdict(lambda b: []), None)
                 check("a blocked, unclear or incomplete answer is not taken to Gemini", agy_asked, [])
 
-                def own_hangs(said: str | None):
+                def own_raises(exc: Exception):
                     def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
                         if cmd[0] == "own.exe":
-                            raise subprocess.TimeoutExpired(cmd, OWN_MODEL_TIMEOUT, output=said)
+                            raise exc
                         return own_says(all_safe)(cmd, **kw)
                     return fake
-                run = own_hangs(json.dumps(own_reply("BLOCK")))
-                check("our own model timed out after part of the answer -> no verdict, Gemini is not asked",
+                run = own_raises(subprocess.TimeoutExpired(["own.exe"], OWN_MODEL_TIMEOUT))
+                check("our own model timed out -> no verdict, Gemini is not asked",
                       (agent_b_review("x")[0], agy_asked), (None, []))
                 gemini_safe = ({"verdict": "SAFE", "reason": "agy"}, "Gemini")
-                run = own_hangs(None)
-                check("our own model timed out without a word -> Gemini", agent_b_review("x"), gemini_safe)
+                run = own_raises(FileNotFoundError("own.exe"))
+                check("our own model's command does not start -> Gemini", agent_b_review("x"), gemini_safe)
                 run = own_says(lambda b: [], rc=255)
                 check("our server is not reachable -> Gemini", agent_b_review("x"), gemini_safe)
                 own_model_config = lambda: None

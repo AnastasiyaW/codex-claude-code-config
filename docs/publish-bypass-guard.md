@@ -30,8 +30,8 @@ The pattern check runs first and always. Then one reviewer reads the whole push,
 1. Claude, every configured account.
 2. An open model on your own server, when no Claude account gave a verdict. The command and the model
    name live in `own_model` of the private fallback file; without them the step is skipped.
-3. Gemini, only when your own model gave no word at all: not configured, not reachable or no reply in
-   time. Its unclear or incomplete answer is not taken to Gemini.
+3. Gemini, only when your own model did not start: not configured or not reachable. Its timeout, unclear
+   or incomplete answer is not taken to Gemini. The command must flush every reply line.
 
 A BLOCK is final. An error, a timeout or an unclear reply is "no verdict" and the push is refused.
 The own model reads the push in pieces of 20 000 characters, the size it was measured with (2026-12-22:
