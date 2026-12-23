@@ -1031,6 +1031,8 @@ Sections headed `diff --message` are commit or tag messages; they are published 
 
 A `<hex-digest-40>` or `<hex-digest-64>` placeholder replaced a git SHA or SHA-256 value
 that its line labels as a hash; it is not a credential.
+An `<own-address>` placeholder is what this scan put in place of the pusher's own email
+address; the placeholder is not a leak. Every address that is written out is still judged.
 
 ALLOW criteria (all must hold):
 - Only generic code, docs, config templates with placeholder values
