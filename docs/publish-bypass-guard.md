@@ -45,6 +45,10 @@ already holds are shown to the reviewer as `<published-id>`. The lookup asks onl
 the push target advertises. A new number, a longer value and a failed lookup are shown as they are. The
 pattern check reads the original text.
 
+The reviewer is told that the diff may be one piece of a longer push, cut at any place, and that broken syntax
+is not a leak. Measured 2026-12-23 with the own model: a clean piece refused for "malformed JSON" passed, and
+5 of 5 planted leaks (mail and phone, database URL, cloud key, home path, a token cut at the end) were blocked.
+
 ## Not covered (residual risk)
 
 - Interpreters and script files: `python -c` that assembles the command from string pieces,
