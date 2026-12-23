@@ -32,6 +32,9 @@ def patched_runtime(*, remote: str, visibility: bool | None, findings, semantic)
             patch.object(MODULE, "collect_push_material", return_value=MODULE.PushMaterial("fixture diff", [])),
             patch.object(MODULE, "agent_a_regex", return_value=findings),
             patch.object(MODULE, "agent_b_claude", return_value=semantic),
+            # Without these two a machine that has them asks the real fallback reviewers.
+            patch.object(MODULE, "find_agy", return_value=None),
+            patch.object(MODULE, "own_model_config", return_value=None),
             patch.object(MODULE, "pushed_material_problems", return_value=None),
         ):
             yield
@@ -227,6 +230,14 @@ class PublicPushScanTests(unittest.TestCase):
         self.assertNotEqual(Path.cwd(), Path(str(observed["cwd"])))
         self.assertEqual(adversarial, observed["payload"]["git_diff"])
         self.assertNotIn(adversarial, MODULE.AGENT_B_SYSTEM_PROMPT)
+
+    def test_own_address_is_masked_alone_and_explained_to_the_reviewer(self) -> None:
+        # 2026-12-23: a reviewer refused every push because nothing told it what the placeholder is.
+        self.assertEqual("author Me <own-address>", MODULE._identity_line("author Me <me@corp.example> 1 +0100", "me@corp.example"))
+        for other in ("author Me <me@corp.example.net>", "author Bob <bob@corp.example>", "author Me me@corp.example"):
+            with self.subTest(other=other):
+                self.assertEqual(other, MODULE._identity_line(other, "me@corp.example"))
+        self.assertIn("`<own-address>` placeholder", MODULE.AGENT_B_SYSTEM_PROMPT)
 
     def test_material_policy_absent_is_explicitly_unarmed(self) -> None:
         with tempfile.TemporaryDirectory() as temp, patch.object(MODULE, "PRIVATE_ROUTING", str(Path(temp) / "missing.json")):
