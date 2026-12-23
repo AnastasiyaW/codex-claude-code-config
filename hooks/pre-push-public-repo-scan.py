@@ -1146,22 +1146,26 @@ def split_for_review(text: str, limit: int = AGENT_B_CHUNK_CHARS) -> list[str]:
 
 
 class ReviewerOut(Exception):
-    """The reviewer's account is out of quota, so it did not look at the diff. Any other failure (error,
-    timeout, unclear reply) is "no verdict" and blocks: no other reviewer is asked for a kinder answer."""
+    """Our own model gave no word about the diff: not configured, not reachable or no reply in time.
+    A reply that is unclear or incomplete is "no verdict" and blocks: no other reviewer is asked for a
+    kinder answer."""
 
 
 def agent_b_review(diff: str) -> tuple[dict | None, str]:
-    """Claude first (every configured account), then Gemini, then our own model, which is asked only
-    when Gemini is out; (None, ...) = no verdict, blocks."""
+    """Claude first (every configured account), then our own model, then Gemini, which is asked only
+    when our own model is out; (None, ...) = no verdict, blocks.
+
+    Owner 2026-12-23: do not wait for Gemini. That day three long pushes with nothing found in them were
+    refused because Gemini did not answer one of their 5-7 chunks within 360 s."""
     result = agent_b_claude(diff)
     if result is not None:
         return result, "Claude"
-    print("[pre-push] Agent B: no Claude account gave a verdict; trying Gemini (agy)", file=sys.stderr)
+    print("[pre-push] Agent B: no Claude account gave a verdict; trying our own model", file=sys.stderr)
     try:
-        return agent_b_gemini(diff), "Gemini"
+        return agent_b_own_model(diff), "own model"
     except ReviewerOut as exc:
-        print(f"[pre-push] Agent B: Gemini is out ({exc}); trying our own model", file=sys.stderr)
-    return agent_b_own_model(diff), "own model"
+        print(f"[pre-push] Agent B: our own model is out ({exc}); trying Gemini (agy)", file=sys.stderr)
+    return agent_b_gemini(diff), "Gemini"
 
 
 def strict_verdict(reply: object) -> dict | None:
@@ -1180,8 +1184,8 @@ def strict_verdict(reply: object) -> dict | None:
 
 
 # Owner decision 2026-12-22: every Claude account was out until 25 December and Gemini for a day, so no
-# public push could be reviewed. The third reviewer is an open model on our own server. The command and
-# the model live in the private fallback file; without them this step gives no verdict.
+# public push could be reviewed. The second reviewer is an open model on our own server. The command and
+# the model live in the private fallback file; without them this step is skipped.
 OWN_MODEL_PIECE_CHARS = 20_000  # measured 2026-12-22 on real news pushes; see docs/publish-bypass-guard.md
 OWN_MODEL_CTX = 24_576
 OWN_MODEL_ANSWER = 2_000
@@ -1212,12 +1216,12 @@ def own_model_pieces(diff: str) -> list[str]:
 
 def agent_b_own_model(diff: str) -> dict | None:
     """Every piece must be judged SAFE; one BLOCK blocks; a missing or unclear answer is no verdict.
+    ReviewerOut when the model said nothing at all.
 
     The command gets one Ollama /api/chat body per line on stdin and prints one reply per line."""
     config = own_model_config()
     if config is None:
-        print("[pre-push] Agent B: our own model is not configured", file=sys.stderr)
-        return None
+        raise ReviewerOut("not configured")
     command, model = config
     prompts = [_review_prompt(piece) for piece in own_model_pieces(diff)]
     if not prompts or None in prompts:
@@ -1232,8 +1236,12 @@ def agent_b_own_model(diff: str) -> dict | None:
     try:
         r = run(command, input="\n".join(bodies) + "\n", timeout=OWN_MODEL_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as exc:
-        print(f"[pre-push] Agent B: our own model did not answer: {type(exc).__name__}", file=sys.stderr)
-        return None
+        if getattr(exc, "output", None):  # part of the answer came; it may hold a BLOCK
+            print("[pre-push] Agent B: our own model did not finish its answer", file=sys.stderr)
+            return None
+        raise ReviewerOut(type(exc).__name__) from exc
+    if r.returncode != 0 and not (r.stdout or "").strip():
+        raise ReviewerOut(f"exit {r.returncode}: {(r.stderr or '').strip()[-200:]}")
     verdicts = [_own_model_verdict(line, model) for line in (r.stdout or "").split("\n") if line.strip()]
     for verdict in verdicts:
         if verdict is not None and verdict["verdict"] == "BLOCK":
@@ -1345,7 +1353,7 @@ def agent_b_gemini(diff: str) -> dict | None:
         if r.returncode == 0 or not _AGY_MODEL_GONE.search(r.stderr or ""):
             break
         print(f"[pre-push] Agent B: agy no longer serves {model}; trying the next admitted model", file=sys.stderr)
-    response, results, out_of_quota = None, 0, False
+    response, results = None, 0
     for line in (r.stdout or "").splitlines():
         try:
             event = json.loads(line)
@@ -1355,13 +1363,8 @@ def agent_b_gemini(diff: str) -> dict | None:
             result, results = event["result"], results + 1
             response = result.get("response") if result.get("status") == "SUCCESS" else None
             if response is None:
-                # agy's own words on 2026-12-22; an account that is out has no reply text at all.
-                out_of_quota = (result.get("status") == "ERROR" and not result.get("response")
-                                and str(result.get("error") or "").startswith("Individual quota reached"))
                 print(f"[pre-push] Agent B: agy turn ended {result.get('status')}: "
                       f"{str(result.get('error') or '')[:200]}", file=sys.stderr)
-    if r.returncode != 0 and results == 1 and out_of_quota:
-        raise ReviewerOut("quota reached")
     # One turn has one result. With several, a later SAFE would overwrite an earlier BLOCK.
     if r.returncode != 0 or results != 1:
         return None
@@ -1668,7 +1671,7 @@ def main() -> int:
         b_result, reviewer = agent_b_review(chunk)
         if b_result is None:
             print(f"[pre-push] Agent B unavailable on chunk {index}/{len(chunks)} (no verdict from Claude, "
-                  "Gemini or our own model, timeout or oversize) — public push blocked", file=sys.stderr)
+                  "our own model or Gemini, timeout or oversize) — public push blocked", file=sys.stderr)
             return 2
         if b_result["verdict"] == "BLOCK":
             print(f"\n[pre-push] ❌ Agent B ({reviewer}) BLOCKED on chunk {index}/{len(chunks)} — "
@@ -1884,6 +1887,7 @@ def self_test() -> int:
             global find_agy
             saved_find_agy = find_agy
             find_agy = lambda: "agy.exe"
+            own_model_config = lambda: None
             gemini_inputs: list[str] = []
 
             def agy_says(stdout: str, rc: int = 0):
@@ -1975,18 +1979,19 @@ def self_test() -> int:
                 find_agy = lambda: "agy.exe"
                 own_model_config = lambda: (["own.exe"], "m1")
                 own_asked: list[dict] = []
-                quota = json.dumps({"event": "result", "result": {
-                    "status": "ERROR", "response": "", "error": "Individual quota reached. Resets in 17h."}})
+                agy_asked: list[str] = []
+                agy_safe = result_line("SUCCESS", '{"verdict": "SAFE", "reason": "agy"}')
 
                 def own_reply(verdict: str, **over) -> dict:
                     return {"model": "m1", "done_reason": "stop", "prompt_eval_count": 9000,
                             "message": {"content": json.dumps({"verdict": verdict, "reason": "r"})}, **over}
 
-                def own_says(answer, rc: int = 0, agy_out: str = quota, agy_rc: int = 3):
-                    """`answer(bodies)` gives the reply objects of our own model."""
+                def own_says(answer, rc: int = 0, agy_out: str = agy_safe):
+                    """`answer(bodies)` gives the reply objects of our own model. Gemini would say SAFE."""
                     def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
                         if cmd[0] == "agy.exe":
-                            return subprocess.CompletedProcess(cmd, agy_rc, agy_out, "")
+                            agy_asked.append(kw["input"])
+                            return subprocess.CompletedProcess(cmd, 0, agy_out, "")
                         if cmd[0] != "own.exe":
                             return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
                         bodies = [json.loads(x) for x in kw["input"].splitlines()]
@@ -2003,7 +2008,7 @@ def self_test() -> int:
                 all_safe = lambda bodies: [own_reply("SAFE") for _ in bodies]
                 three = "".join(f"+line {n:07d}\n" for n in range(OWN_MODEL_PIECE_CHARS * 5 // 2 // 14))
                 run = own_says(all_safe)
-                check("Claude and Gemini out of quota -> our own model gives the verdict",
+                check("Claude out of quota -> our own model gives the verdict",
                       agent_b_review("+one line"), ({"verdict": "SAFE", "reason": "1 piece(s) judged safe"},
                                                     "own model"))
                 check("it gets the diff and the review contract",
@@ -2041,41 +2046,37 @@ def self_test() -> int:
                         ("no message", {"message": None})):
                     check(f"{name} -> no verdict", own_verdict(lambda b: [own_reply("SAFE", **over)]), None)
 
-                def own_hangs(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-                    if cmd[0] == "own.exe":
-                        raise subprocess.TimeoutExpired(cmd, OWN_MODEL_TIMEOUT)
-                    return own_says(all_safe)(cmd, **kw)
-                run = own_hangs
-                check("our own model timed out -> no verdict", agent_b_review("x")[0], None)
+                check("exit 0 without an answer -> no verdict", own_verdict(lambda b: []), None)
+                check("a blocked, unclear or incomplete answer is not taken to Gemini", agy_asked, [])
+
+                def own_hangs(said: str | None):
+                    def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                        if cmd[0] == "own.exe":
+                            raise subprocess.TimeoutExpired(cmd, OWN_MODEL_TIMEOUT, output=said)
+                        return own_says(all_safe)(cmd, **kw)
+                    return fake
+                run = own_hangs(json.dumps(own_reply("BLOCK")))
+                check("our own model timed out after part of the answer -> no verdict, Gemini is not asked",
+                      (agent_b_review("x")[0], agy_asked), (None, []))
+                gemini_safe = ({"verdict": "SAFE", "reason": "agy"}, "Gemini")
+                run = own_hangs(None)
+                check("our own model timed out without a word -> Gemini", agent_b_review("x"), gemini_safe)
+                run = own_says(lambda b: [], rc=255)
+                check("our server is not reachable -> Gemini", agent_b_review("x"), gemini_safe)
                 own_model_config = lambda: None
                 run = own_says(all_safe)
-                check("our own model not configured -> no verdict", agent_b_review("x")[0], None)
+                check("our own model not configured -> Gemini", agent_b_review("x"), gemini_safe)
+                run = own_says(all_safe, agy_out=result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'))
+                check("a Gemini BLOCK is final", (agent_b_review("x")[0] or {}).get("verdict"), "BLOCK")
                 own_model_config = lambda: (["own.exe"], "m1")
 
                 own_asked.clear()
-                error = lambda words, response="": json.dumps({"event": "result", "result": {
-                    "status": "ERROR", "response": response, "error": words}})
-                for name, out, rc in (
-                        ("another Gemini error", error("internal error"), 1),
-                        ("quota words inside another error", error("refused: Individual quota reached"), 1),
-                        ("quota error with a reply", error("Individual quota reached.", "BLOCK"), 3),
-                        ("quota error after a verdict",
-                         result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}') + "\n" + quota, 3),
-                        ("quota error with exit 0", quota, 0),
-                        ("an unclear Gemini reply", result_line("SUCCESS", "Individual quota reached."), 0)):
-                    run = own_says(all_safe, agy_out=out, agy_rc=rc)
-                    check(f"{name} -> blocked, our own model is not asked", agent_b_review("x")[0], None)
-                run = own_says(all_safe, agy_out=result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'),
-                               agy_rc=0)
                 claude_says = lambda cmd, **kw: subprocess.CompletedProcess(
                     cmd, 0, '{"verdict": "BLOCK", "reason": "key"}', "")
                 run = claude_says
                 check("a Claude verdict is final",
                       agent_b_review("x"), ({"verdict": "BLOCK", "reason": "key"}, "Claude"))
-                run = own_says(all_safe, agy_out=result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'),
-                               agy_rc=0)
-                check("a Gemini BLOCK is final", (agent_b_review("x")[0] or {}).get("verdict"), "BLOCK")
-                check("our own model was asked in none of these", own_asked, [])
+                check("our own model was not asked after it", own_asked, [])
 
                 key = "K" * 40
                 long_line = "+" + "a" * (OWN_MODEL_PIECE_CHARS - 21) + key + "b" * 50 + "\n"
