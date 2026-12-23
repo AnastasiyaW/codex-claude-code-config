@@ -156,8 +156,10 @@ class PublishedRecordNumberTests(unittest.TestCase):
 
     def test_a_number_known_only_locally_is_still_judged(self):
         def local_only(repo):
-            repo.git("branch", "other")
-            repo.git("update-ref", "refs/remotes/origin/other", "HEAD")
+            repo.git("update-ref", "refs/remotes/origin/other", "HEAD")  # the remote never had this commit
+            (repo.work / "again.json").write_text(self.NEW, encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "c3")
         self.assertIn(self.NEW, self.scan(f'"id": "{self.NEW}"', spoil=local_only)[1])
 
     def test_a_failed_lookup_shows_the_number(self):
