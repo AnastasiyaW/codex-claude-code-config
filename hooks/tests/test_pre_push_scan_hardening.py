@@ -177,7 +177,8 @@ class FragmentNoteTests(unittest.TestCase):
     def test_the_reviewer_is_told_that_a_piece_may_be_cut(self):
         prompt = " ".join(MODULE.AGENT_B_SYSTEM_PROMPT.split())
         self.assertIn("The diff may be one piece of a longer push, cut at any place", prompt)
-        self.assertIn("Broken syntax is not a leak; judge only the BLOCK criteria.", prompt)
+        self.assertIn("Broken syntax alone is not a leak.", prompt)
+        self.assertIn("Anything the BLOCK criteria name is still BLOCK inside broken or cut text.", prompt)
 
     def test_the_note_stands_between_the_block_and_the_allow_criteria(self):
         prompt = MODULE.AGENT_B_SYSTEM_PROMPT
