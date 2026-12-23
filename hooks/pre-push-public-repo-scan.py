@@ -1070,6 +1070,9 @@ An `<own-address>` placeholder is what this scan put in place of the pusher's ow
 address; the placeholder is not a leak. Every address that is written out is still judged.
 A `<published-id>` placeholder replaced a public record number that this public repository already
 holds; the placeholder is not a credential. Everything around it is still judged.
+The diff may be one piece of a longer push, cut at any place, so JSON or code in it can begin or end in
+the middle. Broken syntax alone is not a leak. Anything the BLOCK criteria name is still BLOCK inside
+broken or cut text.
 
 ALLOW criteria (all must hold):
 - Only generic code, docs, config templates with placeholder values

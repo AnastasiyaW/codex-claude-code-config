@@ -45,8 +45,16 @@ already holds are shown to the reviewer as `<published-id>`. The lookup asks onl
 the push target advertises. A new number, a longer value and a failed lookup are shown as they are. The
 pattern check reads the original text.
 
+The reviewer is told that the diff may be one piece of a longer push, cut at any place, and that broken syntax
+alone is not a leak; a leak inside broken or cut text is still blocked. Measured 2026-12-23 with the own model: a clean piece refused for "malformed JSON" passed, and
+6 of 6 planted leaks (mail and phone, database URL, home path, a cloud key and a password inside broken
+JSON, a token cut at the end) were blocked.
+
 ## Not covered (residual risk)
 
+- Only the own model reads pieces that overlap. Claude and Gemini get chunks of 120 000 characters cut at line
+  ends without an overlap, so in a single longer line a value on the cut reaches them in two halves. The
+  pattern check still reads the whole text.
 - Interpreters and script files: `python -c` that assembles the command from string pieces,
   `node -e`, `bash x.sh`, a script written to disk and run in a later call.
 - Other publishing surfaces: issues and comments (`gh issue create`, `gh pr comment`), GitHub
