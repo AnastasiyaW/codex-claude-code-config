@@ -1235,9 +1235,9 @@ def agent_b_own_model(diff: str) -> dict | None:
     }) for prompt in prompts]
     try:
         r = run(command, input="\n".join(bodies) + "\n", timeout=OWN_MODEL_TIMEOUT)
-    except OSError as exc:
+    except (FileNotFoundError, PermissionError) as exc:  # the command itself did not start
         raise ReviewerOut(type(exc).__name__) from exc
-    except subprocess.SubprocessError as exc:  # it was reading the diff; a BLOCK may be lost with the rest
+    except (OSError, subprocess.SubprocessError) as exc:  # it was reading the diff; a BLOCK may be lost with the rest
         print(f"[pre-push] Agent B: our own model did not finish: {type(exc).__name__}", file=sys.stderr)
         return None
     if r.returncode != 0 and not (r.stdout or "").strip():
@@ -2057,6 +2057,9 @@ def self_test() -> int:
                     return fake
                 run = own_raises(subprocess.TimeoutExpired(["own.exe"], OWN_MODEL_TIMEOUT))
                 check("our own model timed out -> no verdict, Gemini is not asked",
+                      (agent_b_review("x")[0], agy_asked), (None, []))
+                run = own_raises(OSError("write error"))
+                check("a broken exchange with our own model -> no verdict, Gemini is not asked",
                       (agent_b_review("x")[0], agy_asked), (None, []))
                 gemini_safe = ({"verdict": "SAFE", "reason": "agy"}, "Gemini")
                 run = own_raises(FileNotFoundError("own.exe"))
