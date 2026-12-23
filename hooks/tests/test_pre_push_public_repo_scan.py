@@ -32,6 +32,9 @@ def patched_runtime(*, remote: str, visibility: bool | None, findings, semantic)
             patch.object(MODULE, "collect_push_material", return_value=MODULE.PushMaterial("fixture diff", [])),
             patch.object(MODULE, "agent_a_regex", return_value=findings),
             patch.object(MODULE, "agent_b_claude", return_value=semantic),
+            # Without these two a machine that has them asks the real fallback reviewers.
+            patch.object(MODULE, "find_agy", return_value=None),
+            patch.object(MODULE, "own_model_config", return_value=None),
             patch.object(MODULE, "pushed_material_problems", return_value=None),
         ):
             yield
