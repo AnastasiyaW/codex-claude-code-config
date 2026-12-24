@@ -48,6 +48,11 @@ CASES = [
     ("ssh host 'bash -s' <<'EOF'\nrsync -a /src/ /dst/\nEOF", True,
      "a here-doc executed as a remote shell really does run rsync"),
     ('git clone https://example.com/repo.git', True, "a clone"),
+    ("ssh host \"rm -- '/srv/sftp-uploads/incoming/a.partial'\"", False,
+     "sftp inside a folder name joined by a hyphen is a path, not the tool"),
+    ('sftp -b batch.txt user@host', True, "a real sftp session"),
+    ('/usr/bin/sftp user@host', True, "sftp by full path"),
+    ('scp -r dir host:/x', True, "scp with a flag"),
 ]
 
 failures = []
