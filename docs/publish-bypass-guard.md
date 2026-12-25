@@ -45,6 +45,13 @@ already holds are shown to the reviewer as `<published-id>`. The lookup asks onl
 the push target advertises. A new number, a longer value and a failed lookup are shown as they are. The
 pattern check reads the original text.
 
+In pushes to our public news feed alone (owner 2026-12-24 and 2026-12-25) the reviewer gets a note, `NEWS_FEED_NOTE`: a source link
+to a document on Google Docs, Notion, Feishu or Lark, the bare words "@gmail.com" with no mailbox name, and the promo codes
+listed in `published_promo_codes` of the private fallback file are not leaks. The number of a news item, `n-` and 10 hex digits, is shown as `<news-id>` when the pushed commit has the
+file `news/items/<number>.json`; any other number stays visible. Nothing else is replaced; other repositories do not
+get the note, and the pattern check does not know about it. Limit: a link to a document of ours whose address names
+nobody looks the same as a stranger's, and so does a random value typed in the place of a document number.
+
 The reviewer is told that the diff may be one piece of a longer push, cut at any place, and that broken syntax
 alone is not a leak; a leak inside broken or cut text is still blocked. Measured 2026-12-23 with the own model: a clean piece refused for "malformed JSON" passed, and
 6 of 6 planted leaks (mail and phone, database URL, home path, a cloud key and a password inside broken

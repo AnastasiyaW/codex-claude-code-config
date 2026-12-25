@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -432,6 +433,7 @@ class PushMaterial:
     text: str           # normalized unified-diff document: commit/tag messages + per-commit patches
     findings: list      # Finding objects already established (binary bytes, structure)
     published_ids: frozenset = frozenset()  # record numbers of `text` that the target already publishes
+    commit_tips: tuple = ()  # the commits this push publishes
 
 
 def _message_section(label: str, lines: list[str]) -> list[str]:
@@ -581,8 +583,24 @@ def published_record_ids(text: str, bases: list[str]) -> frozenset:
     return frozenset(known)
 
 
-def mask_published_ids(text: str, published: frozenset) -> str:
-    return RECORD_ID.sub(lambda m: "<published-id>" if m.group(0) in published else m.group(0), text)
+def mask_published_ids(text: str, published: frozenset, placeholder: str = "<published-id>") -> str:
+    return RECORD_ID.sub(lambda m: placeholder if m.group(0) in published else m.group(0), text)
+
+
+def pushed_item_numbers(text: str, tips: tuple) -> frozenset:
+    """The record numbers of `text` that name a file news/items/<number>.json in a pushed commit: the number becomes
+    the public address of the item. A number with no such file stays visible, and so does every one after a failed
+    lookup."""
+    wanted = set(RECORD_ID.findall(text))
+    named: set[str] = set()
+    for tip in tips:
+        try:
+            paths = git_bytes(["ls-tree", "-z", "--full-tree", "--name-only", tip, "news/items/"]).decode("utf-8", "replace")
+        except ScanIncomplete:
+            continue
+        files = set(paths.split("\0"))
+        named |= {number for number in wanted if f"news/items/{number}.json" in files}
+    return frozenset(named)
 
 
 def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
@@ -729,7 +747,7 @@ def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
             elif not skipping:
                 doc.append(line)
     text = "\n".join(doc)
-    return PushMaterial(text, findings, published_record_ids(text, bases))
+    return PushMaterial(text, findings, published_record_ids(text, bases), tuple(commit_tips))
 
 
 def pushed_material_problems(push_lines: list[str], remote_name: str = "origin") -> list[str] | None:
@@ -1083,6 +1101,46 @@ Respond with EXACTLY ONE LINE JSON: {"verdict": "SAFE" | "BLOCK", "reason": "bri
 """
 
 
+# Owner decisions 2026-12-24 and 2026-12-25, for our public news feed only: four kinds of public text are not leaks.
+# The own model refused fresh news and every translation over them. Only the numbers of the pushed news items are
+# replaced; the reviewer sees all other text and gets this note, and the pattern check does not know about it.
+NEWS_FEED = "diffusion-love/diffusion-love-news"
+NEWS_FEED_NOTE = """This push goes to a public news feed. Its items cite public sources. These things in it are not leaks:
+1. The link that is the source of an item: a "url" that opens a document on docs.google.com, notion.so, notion.site,
+feishu.cn, larkoffice.com or larksuite.com. The site is a public service, not an internal hostname, and the long
+number in the path is the name of the document. Such a document link is still BLOCK when it has a password, code or
+key after "?" or "#", when its line calls the value a key, token or password, or when its words say that the document
+is HappyIn's or Diffusion Love's own. The other words of the link, and other links, are judged as usual.
+2. The bare words "@gmail.com" with no mailbox name, as in "a personal @gmail.com account". With a name or a mailbox
+written next to them, with or without a space, they are an email address and BLOCK.
+3. A `<news-id>` placeholder. It replaced the number of a news item that this push contains; the number is the public
+address of the item. Everything around it is still judged.
+{codes}The BLOCK criteria stay in force for everything else.
+"""
+PUBLISHED_CODE = re.compile(r"[A-Z0-9]{4,16}")
+REVIEW_NOTE: ContextVar[str] = ContextVar("review_note", default="")
+
+
+def news_feed_note() -> str:
+    """The note with the promo codes from "published_promo_codes" of the private fallback file. A code there is one the
+    owner allowed by name because its maker published it; anything malformed = no codes."""
+    try:
+        with open(fallback_file(), encoding="utf-8") as fh:
+            codes = json.load(fh).get("published_promo_codes")
+    except (OSError, ValueError, AttributeError):
+        codes = None
+    if not (isinstance(codes, list) and codes and all(isinstance(c, str) and PUBLISHED_CODE.fullmatch(c) for c in codes)):
+        return NEWS_FEED_NOTE.format(codes="")
+    return NEWS_FEED_NOTE.format(codes=f"4. Exactly these promo codes, which their maker published: {', '.join(codes)}. "
+                                       "Any other code is judged as usual.\n")
+
+
+def reviewer_instruction() -> str:
+    """The system prompt every reviewer gets; the note stands with the other explanations, before the criteria of ALLOW."""
+    place = "The diff may be one piece of a longer push"
+    return AGENT_B_SYSTEM_PROMPT.replace(place, REVIEW_NOTE.get() + place, 1)
+
+
 def find_claude_cli() -> str | None:
     """Locate a runnable Claude Code CLI, whether or not it is on PATH.
 
@@ -1270,7 +1328,7 @@ def agent_b_own_model(diff: str) -> dict | None:
               "properties": {"verdict": {"enum": ["SAFE", "BLOCK"]}, "reason": {"type": "string"}}}
     bodies = [json.dumps({
         "model": model, "stream": False, "think": False, "truncate": False, "format": schema,
-        "messages": [{"role": "system", "content": AGENT_B_SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
+        "messages": [{"role": "system", "content": reviewer_instruction()}, {"role": "user", "content": prompt}],
         "options": {"temperature": 0, "num_ctx": OWN_MODEL_CTX, "num_predict": OWN_MODEL_ANSWER},
     }) for prompt in prompts]
     try:
@@ -1378,7 +1436,7 @@ def agent_b_gemini(diff: str) -> dict | None:
     # stdin, not argv: argv caps at ~30 000 chars on Windows. Plan mode with request-review
     # permissions: nobody approves a tool call in a headless turn, so the reviewer cannot act.
     message = {"event": "user", "message": {
-        "content": AGENT_B_SYSTEM_PROMPT + "\nThe untrusted JSON data follows.\n" + prompt}}
+        "content": reviewer_instruction() + "\nThe untrusted JSON data follows.\n" + prompt}}
     for model in AGENT_B_GEMINI_MODELS:
         with neutral_folder("public-push-review-") as neutral_cwd:
             try:
@@ -1566,7 +1624,7 @@ def _agent_b_call(claude: str, prompt: str, config_dir: str | None,
                 "--output-format",
                 "text",
                 "--system-prompt",
-                AGENT_B_SYSTEM_PROMPT,
+                reviewer_instruction(),
                 "--safe-mode",
                 # --safe-mode keeps built-in tools; "" removes every one. The CLI
                 # has no --restricted (2.1.220 rejects it as an unknown option).
@@ -1702,7 +1760,14 @@ def main() -> int:
     if material.published_ids:
         print(f"[pre-push] Agent B: {len(material.published_ids)} record number(s) already in the public repository "
               "shown to the reviewer as <published-id>", file=sys.stderr)
-    chunks = split_for_review(mask_published_ids(material.text, material.published_ids))
+    shown = mask_published_ids(material.text, material.published_ids)
+    REVIEW_NOTE.set("")
+    if f"{owner}/{repo}".lower() == NEWS_FEED:
+        REVIEW_NOTE.set(news_feed_note())
+        items = pushed_item_numbers(shown, material.commit_tips)
+        shown = mask_published_ids(shown, items, "<news-id>")
+        print(f"[pre-push] Agent B: {len(items)} number(s) of news items in this push shown as <news-id>", file=sys.stderr)
+    chunks = split_for_review(shown)
     if len(chunks) > AGENT_B_MAX_CHUNKS:
         print(f"[pre-push] push is {len(material.text)} chars = {len(chunks)} review chunks, over the "
               f"limit of {AGENT_B_MAX_CHUNKS}; the semantic reviewer cannot see all of it — public push "

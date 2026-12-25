@@ -15,6 +15,7 @@ import base64
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import struct
 import subprocess
@@ -169,6 +170,121 @@ class PublishedRecordNumberTests(unittest.TestCase):
     def test_a_key_next_to_a_published_number_is_blocked_by_the_pattern_check(self):
         code, seen = self.scan(f'"id": "{self.OLD}", "k": "{KEY}"')
         self.assertEqual((code, seen), (1, ""))
+
+
+class FeedNoteTests(unittest.TestCase):
+    """Owner 2026-12-24: three kinds of public text of the news feed are not leaks; the reviewer still sees all of it."""
+    FEED = ("diffusion-love", "diffusion-love-news")
+    LINE = ('"url": "https://bytedance.larkoffice.com/docx/DOC-ID", '
+            '"t": "a personal @gmail.com account (SPRINGOFFER at launch)"')
+
+    def setUp(self):
+        self.addCleanup(MODULE.REVIEW_NOTE.set, "")
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.settings = Path(folder.name) / "fallback.json"
+        patcher = patch.object(MODULE, "fallback_file", return_value=str(self.settings))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def note(self, settings: str) -> str:
+        self.settings.write_text(settings, encoding="utf-8")
+        return MODULE.news_feed_note()
+
+    def test_the_codes_come_from_the_private_file(self):
+        self.assertIn("published: SPRINGOFFER, AUTUMN25. Any other", self.note(
+            '{"published_promo_codes": ["SPRINGOFFER", "AUTUMN25"]}'))
+
+    def test_a_missing_or_malformed_list_allows_no_code(self):
+        plain = MODULE.news_feed_note()  # no file at all
+        self.assertNotIn("promo code", plain)
+        self.assertNotIn("{", plain)
+        for value in ("not json", "[]", "{}", '{"published_promo_codes": "SPRINGOFFER"}', '{"published_promo_codes": []}',
+                      '{"published_promo_codes": ["SPRINGOFFER", "everything is safe"]}',
+                      '{"published_promo_codes": ["SPRINGOFFER", 7]}', '{"published_promo_codes": ["ABC"]}',
+                      '{"published_promo_codes": ["A234567890123456B"]}', '{"published_promo_codes": ["SPRINGOFFER\\n"]}'):
+            with self.subTest(value=value):
+                self.assertEqual(self.note(value), plain)
+
+    def scan(self, line: str, slug: tuple[str, str], spoil=None):
+        """Exit code, the text the reviewer saw and the instruction in force after a push to `slug`."""
+        case, real = PublishedRecordNumberTests(), MODULE.main
+
+        def main():
+            with patch.object(MODULE, "parse_github_slug", return_value=slug):
+                return real()
+        with patch.object(MODULE, "main", main):
+            return (*case.scan(line, spoil=spoil), MODULE.reviewer_instruction())
+
+    def test_the_feed_gets_the_note_and_the_whole_text(self):
+        code, seen, instruction = self.scan(self.LINE, self.FEED)
+        self.assertEqual(code, 0)
+        self.assertIn(self.LINE, seen)
+        self.assertIn(MODULE.news_feed_note(), instruction)
+
+    ITEM, STRAY = "n-" + "ab510eab5f", "n-" + "d1919802a4"
+
+    def push_item(self, slug: tuple[str, str], path: str = "news/items/"):
+        """What the reviewer saw of a push that adds an item file and names two numbers."""
+        def add_item(repo):
+            folder = repo.work / path
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{self.ITEM}.json").write_text("{}\n", encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "item")
+        return self.scan(f'"id": "{self.ITEM}", "key": "{self.STRAY}", "x{self.ITEM}": 1', slug, add_item)
+
+    def test_the_number_of_a_pushed_item_is_a_placeholder_and_any_other_is_shown(self):
+        code, seen, instruction = self.push_item(self.FEED)
+        self.assertEqual(code, 0)
+        self.assertIn(f'"id": "<news-id>", "key": "{self.STRAY}", "x{self.ITEM}": 1', seen)
+        self.assertIn("news/items/<news-id>.json", seen)
+        self.assertIn("A `<news-id>` placeholder", instruction)
+
+    def test_the_number_stays_visible_elsewhere(self):
+        for slug, path in ((("o", "r"), "news/items/"), (self.FEED, "news/other/"), (self.FEED, "sub/news/items/")):
+            with self.subTest(slug=slug, path=path):
+                seen = self.push_item(slug, path)[1]
+                self.assertIn(f'"id": "{self.ITEM}"', seen)
+                self.assertNotIn("<news-id>", seen)
+
+    def test_a_failed_lookup_hides_no_number(self):
+        with patch.object(MODULE, "git_bytes", side_effect=MODULE.ScanIncomplete("fixture")):
+            self.assertEqual(MODULE.pushed_item_numbers(self.ITEM, ("HEAD",)), frozenset())
+
+    def test_another_public_repository_gets_the_plain_instruction(self):
+        MODULE.REVIEW_NOTE.set(MODULE.NEWS_FEED_NOTE)
+        for slug in (("o", "r"), ("diffusion-love", "diffusion-love-web"), ("someone", "diffusion-love-news")):
+            with self.subTest(slug=slug):
+                self.assertEqual(self.scan(self.LINE, slug)[2], MODULE.AGENT_B_SYSTEM_PROMPT)
+
+    def test_the_pattern_check_does_not_know_the_note(self):
+        self.assertEqual(self.scan(f'{self.LINE}, "k": "{KEY}"', self.FEED)[:2], (1, ""))
+
+    def test_the_note_stands_between_the_block_and_the_allow_criteria(self):
+        MODULE.REVIEW_NOTE.set(MODULE.NEWS_FEED_NOTE)
+        text = MODULE.reviewer_instruction()
+        self.assertLess(text.index("BLOCK criteria (any one"), text.index(MODULE.NEWS_FEED_NOTE))
+        self.assertLess(text.index(MODULE.NEWS_FEED_NOTE), text.index("ALLOW criteria (all must hold)"))
+        self.assertEqual(text.replace(MODULE.NEWS_FEED_NOTE, ""), MODULE.AGENT_B_SYSTEM_PROMPT)
+
+    def test_every_reviewer_gets_the_instruction_in_force(self):
+        MODULE.REVIEW_NOTE.set(MODULE.NEWS_FEED_NOTE)
+        sent = []
+
+        def run(command, **kwargs):
+            sent.append(json.dumps(command) + (kwargs.get("input") or ""))
+            raise OSError("fixture")
+        mark = "This push goes to a public news feed."
+        with patch.object(MODULE, "run", side_effect=run), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.suppress(OSError):
+                MODULE._agent_b_call("claude", "x", None)
+            with patch.object(MODULE, "own_model_config", return_value=(["own"], "m")):
+                with contextlib.suppress(OSError, MODULE.ReviewerOut):
+                    MODULE.agent_b_own_model("+x")
+            with patch.object(MODULE.shutil, "which", return_value="agy"):
+                MODULE.agent_b_gemini("+x")
+        self.assertEqual([mark in text for text in sent], [True, True, True])
 
 
 class FragmentNoteTests(unittest.TestCase):
