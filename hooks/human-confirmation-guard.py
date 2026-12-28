@@ -87,6 +87,7 @@ from backup_swap import (  # noqa: E402
 )
 from safety_common import (  # noqa: E402
     GIT_FORCE_BRANCH_DELETE_PATTERNS,
+    OWNER_ONLY_STEP,
     allow,
     any_match,
     bash_command,
@@ -2505,18 +2506,23 @@ FORCE_WORDS = re.compile(r"\b(?:убей(?:те)?|убить|убьём|убив
                          r"\btaskkill\b[^\n]*\s(?:/{1,2}|-)F\b", re.IGNORECASE)
 
 
-def stop_only(cmd: str) -> bool:
+def stop_shape(cmd: str) -> bool:
     """True when every destructive part of cmd (ssh unwrapped) is a plain process/unit stop, there is at
-    least one, everything else is read-only, and no target is the box's own access/tunnel/mount daemon."""
+    least one, and everything else is read-only. Says nothing about WHAT is stopped (see stop_only)."""
     if not _only_segments(cmd, STOP_SEGMENT, STOP_COMPANION):
         return False
     try:
-        targets = stop_targets(cmd)
+        return bool(stop_targets(cmd))
     except ValueError:
         return False
-    # residual risk (documented): a pid is checked only for being named, not resolved to its process here
-    if not targets:
+
+
+def stop_only(cmd: str) -> bool:
+    """stop_shape, and no target is the box's own access/tunnel/mount daemon."""
+    if not stop_shape(cmd):
         return False
+    # residual risk (documented): a pid is checked only for being named, not resolved to its process here
+    targets = stop_targets(cmd)
     # review 2026-10-29: a unit is a service, by name or with .service; every other unit type (target,
     # slice, scope, socket, mount, timer ...) is refused instead of listing the dangerous ones
     try:
@@ -2632,6 +2638,26 @@ def _restart_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[
 
 # any negation next to her pasted stop line (owner 2026-11-21)
 STOP_LINE_NOT = _Folded(re.compile(r"\bне\b|\bнет\b|\bпогоди|\bподожди|\bоставь|\bdon'?t\b|\bno\b", re.IGNORECASE))
+
+
+def _owner_only_stop(cmd: str, prompt: str, answer: str) -> tuple[bool, str]:
+    """A stop of the box's own access/tunnel/mount daemon: never an agent's step, whatever she answers.
+
+    Owner 2026-12-28 («таких противоречий быть не должно»): she said yes to stopping a named
+    tailscale unit, this guard refused with "no protected daemon", and stop-phrase-guard told the
+    agent to run it itself. The refusal stands. When she was told the name and did not object, it
+    starts with OWNER_ONLY_STEP, and stop-phrase-guard accepts handing her exactly that command.
+    """
+    if NOT_A_GO.search(prompt) or NOT_A_STOP_GO.search(prompt):
+        return False, "the request negates, hesitates or asks a question"
+    unnamed = [t for t in stop_targets(cmd) if not re.search(
+        r"(?<![\w.\-/~:])" + re.escape(t.removesuffix(".service")) + r"(?:\.service)?(?![\w\-/]|\.\w)",
+        f"{prompt}\n{answer}")]
+    if unnamed:
+        return False, ("an access service of the machine (ssh, tailscale, tunnel, network, mounts) is never stopped "
+                       "by an agent, and her yes does not change that; the last exchange with the owner does not "
+                       f"name: {', '.join(unnamed)}")
+    return False, OWNER_ONLY_STEP
 
 
 def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[bool, str]:
@@ -3524,6 +3550,8 @@ def _approved_by_owner(cmd: str, event: dict, prompt: str, answer: str, paths_pr
         return _branch_rm_approval(branches, cmd, prompt, answer, event)
     if stop_only(cmd):
         return _stop_approval(cmd, prompt, answer, event)
+    if stop_shape(cmd):   # a plain stop that stop_only refused: its target is an access service
+        return _owner_only_stop(cmd, prompt, answer)
     if move_to_temp_parts(cmd):
         return _move_temp_approval(cmd, prompt, answer, event)
     moved, why, rec = relocate_list_request(cmd, prompt, answer)
@@ -3797,6 +3825,14 @@ def main() -> None:
         log("INFO", "require_human_confirmation", "owner-requested-delete", hit or "", why)
         allow()
 
+    if why == OWNER_ONLY_STEP:
+        log("BLOCK", "require_human_confirmation", "owner-only-step", hit, cmd[:250])
+        block(
+            f"{OWNER_ONLY_STEP}: цель - служба доступа к машине (ssh, tailscale, туннель, сеть, диски) или "
+            "юнит, который не .service. Их агент не останавливает даже с «да» владелицы, поэтому отказ "
+            "окончательный: не повторяй команду, не ищи обход и не проси ещё одно «да». Если шаг правда нужен, "
+            "сначала скажи, что команда отключит и как вернуть, а в самом конце ответа поставь «Запусти:» и "
+            "ровно эту команду одним блоком кода, после неё ничего. stop-phrase-guard такую передачу пропускает.")
     log("BLOCK", "require_human_confirmation", "no-owner-request", hit, f"{why} | {cmd[:250]}")
     # A leftover git lock is the one deletion an agent can settle itself: the
     # tool below proves "no owner" (age + no older git process) before unlinking.

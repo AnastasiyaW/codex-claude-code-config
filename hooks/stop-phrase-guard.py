@@ -572,10 +572,11 @@ def get_final_assistant_message(transcript_path: str | None) -> str:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        role = obj.get("role") or obj.get("message", {}).get("role")
+        inner = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        role = obj.get("role") or inner.get("role")
         if role != "assistant":
             continue
-        content = obj.get("content") or obj.get("message", {}).get("content")
+        content = obj.get("content") or inner.get("content")
         if isinstance(content, str):
             last_content = content
         elif isinstance(content, list):
@@ -633,10 +634,11 @@ def get_user_messages(transcript_path: str | None) -> list[str]:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        role = obj.get("role") or obj.get("message", {}).get("role")
+        inner = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        role = obj.get("role") or inner.get("role")
         if role != "user" or _harness_row(obj):
             continue
-        content = obj.get("content") or obj.get("message", {}).get("content")
+        content = obj.get("content") or inner.get("content")
         if isinstance(content, str):
             text = content.strip()
         elif isinstance(content, list):
@@ -1109,12 +1111,109 @@ def agent_owns_phrase(message: str, start: int) -> bool:
     return not second or first[-1].start() > second[-1].start()
 
 
+def _same_command(text: str) -> str:
+    """One spelling of a command: outer space dropped, double quotes read as single.
+
+    A command with `$`, a backtick or a backslash keeps its quotes: there the two
+    kinds of quotes mean different things.
+    """
+    text = text.strip()
+    return text if re.search(r"[$`\\]", text) else text.replace('"', "'")
+
+
+def owner_only_commands(transcript_path: str | None) -> frozenset[str]:
+    """Commands a guard refused for good (OWNER_ONLY_STEP) since the owner's last message.
+
+    Only the harness writes `permissionDecision` into a row, so a command that
+    prints the marker does not count, and neither does a refusal in a subagent.
+    """
+    from safety_common import OWNER_ONLY_STEP
+
+    calls: dict[str, str] = {}
+    refused: set[str] = set()
+    try:
+        lines = Path(transcript_path or "").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict) or row.get("isSidechain"):
+            continue
+        message = row.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if message.get("role") == "assistant":
+            for block in blocks:
+                asked = block.get("input")
+                if isinstance(asked, dict) and isinstance(asked.get("command"), str):
+                    calls[str(block.get("id"))] = asked["command"]
+            continue
+        if message.get("role") != "user":
+            continue
+        typed = isinstance(content, str) or any(b.get("type") == "text" for b in blocks)
+        if typed and not _harness_row(row):
+            refused.clear()   # a new message from the owner: an older refusal proves nothing now
+            continue
+        decision = row.get("permissionDecision")
+        if not (isinstance(decision, dict) and decision.get("decision") == "reject"
+                and decision.get("source") == "hook"):
+            continue
+        for block in blocks:
+            said = block.get("content")
+            if isinstance(said, list):
+                said = "".join(str(b.get("text", "")) for b in said if isinstance(b, dict))
+            reason = re.sub(r"^PreToolUse:\w+ hook error:\s*", "", str(said or ""))
+            command = calls.get(str(block.get("tool_use_id")))
+            if command and reason.startswith(OWNER_ONLY_STEP):
+                refused.add(_same_command(command))
+    return frozenset(refused)
+
+
+# The end of a message that hands one command over: a sentence of its own that holds only the
+# verb, then the command, then nothing.
+_LAST_HANDOVER = re.compile(
+    r"(?:\A|(?<=[.!?\n]))[ \t]*(?i:нажми(?:те)?\s+run|запусти(?:те)?|выполни(?:те)?|run|execute)(?:\s*:)?\s*"
+    r"(?:```[^\n`]*\n(?P<fence>[^`]+)```|`(?P<span>[^`\n]+)`\.?)\s*\Z"
+)
+
+
+# Orders _USER_WORK_DIRECTIVE does not know. Alone they pass there; beside a closing hand-over they
+# used to be blocked by its verb, so with one of them in the text the hand-over is not exempt.
+_OTHER_ORDER = re.compile(
+    r"(?i)" + _VERB_START + r"(?:(?:удали|сотри|останови|перезапусти|перезагрузи|отключи|выключи|включи|"
+    r"сделай|поставь|перенеси|замени|поменяй|исправь|обнови|добавь|убери|проверь|зайди|войди|смени)(?:те)?|"
+    r"(?:delete|remove|stop|restart|reboot|disable|enable|install|update|change|fix|add|check))" + _VERB_END
+)
+
+
+def without_owner_only_steps(message: str, refused: frozenset[str]) -> str:
+    """The message minus its closing hand-over of a refused command.
+
+    Only the last sentence qualifies, with nothing beside the verb and the command, and only
+    when the text before it gives no other order. That text is read as written, code and paths
+    included: a masked path once hid the verb glued to it. Work written next to the command once passed
+    on the verb removed with it (review 2026-12-28: "Запусти `CMD` и потом удали ...").
+    """
+    last = _LAST_HANDOVER.search(message) if refused else None
+    if (last and _same_command(last.group("fence") or last.group("span")) in refused
+            and not _OTHER_ORDER.search(message, 0, last.start())):
+        return message[:last.start()]
+    return message
+
+
 def agent_capable_user_homework(
     message: str,
     user_messages: list[str],
     event: dict,
+    refused: frozenset[str] = frozenset(),
 ) -> str | None:
     """Detect an executable machine step handed back during an action request."""
+    message = without_owner_only_steps(message, refused)
     try:
         classifier = load_user_task_guard()
     except Exception as exc:  # keep an advisory detector from breaking every Stop
@@ -1211,7 +1310,9 @@ HOMEWORK_REASON = (
     "prefix, report the observed waiting prompt, and request only that minimal input. "
     "A real inaccessible environment must bind the exact work order to an evidence-backed "
     "durable BLOCKED_EXTERNAL state; Blocker/Access inventory/Needed authority/Recheck "
-    "labels in prose alone do not count."
+    "labels in prose alone do not count. A command that a guard refused with OWNER-ONLY STEP "
+    "after the owner's last message may be handed over: a closing sentence with only the verb "
+    "and exactly that command, nothing added and nothing after it."
 )
 
 
@@ -1254,6 +1355,7 @@ def main() -> int:
         message,
         get_user_messages(transcript_path),
         event,
+        owner_only_commands(transcript_path),
     )
     if homework:
         hits.append(("agent_capable_user_homework", homework))
