@@ -40,6 +40,11 @@ GIT_FORCE_BRANCH_DELETE_PATTERNS = (
 )
 
 
+# Contract between two guards: a block reason that STARTS with this marker says no approval will ever let
+# an agent run the command, so only the owner can. human-confirmation-guard writes it; stop-phrase-guard
+# reads it from the transcript and lets exactly that command be handed to her.
+OWNER_ONLY_STEP = "OWNER-ONLY STEP"
+
 _CURRENT_EVENT: dict = {}
 
 
