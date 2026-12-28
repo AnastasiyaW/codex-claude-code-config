@@ -31,6 +31,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +48,21 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+@contextmanager
+def neutral_folder(prefix: str):
+    """An empty working folder for a child process; its cleanup never raises.
+
+    Not TemporaryDirectory: on Python 3.10, the interpreter the installed wrapper picks first, a folder a
+    child still holds makes its cleanup recurse until RecursionError, even with ignore_cleanup_errors.
+    Measured 2026-12-17: agy had answered, and the push was refused as an internal error.
+    """
+    folder = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def get_remote_url(remote: str) -> str | None:
@@ -209,7 +226,7 @@ def remote_advertised_shas(remote: str) -> set[str]:
                                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                                 "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES"))}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
-    with tempfile.TemporaryDirectory(prefix="pre-push-ls-remote-", ignore_cleanup_errors=True) as neutral:
+    with neutral_folder("pre-push-ls-remote-") as neutral:
         out = git_bytes(["ls-remote", remote], env=env, cwd=neutral).decode("utf-8", "replace")
     shas = set()
     for line in out.splitlines():
@@ -415,6 +432,8 @@ def _png_text_chunks(data: bytes) -> list[str]:
 class PushMaterial:
     text: str           # normalized unified-diff document: commit/tag messages + per-commit patches
     findings: list      # Finding objects already established (binary bytes, structure)
+    published_ids: frozenset = frozenset()  # record numbers of `text` that the target already publishes
+    commit_tips: tuple = ()  # the commits this push publishes
 
 
 def _message_section(label: str, lines: list[str]) -> list[str]:
@@ -539,6 +558,51 @@ def _commit_header_lines(sha: str, own: str, findings: list) -> list[str]:
     return out
 
 
+# A record number of our public news feed: "n-" and 10 hex digits (40 bits). Owner 2026-12-23: do not take
+# the numbers of published news for keys; the own model refused a translation batch over two of them.
+RECORD_ID = re.compile(r"(?<![A-Za-z0-9_-])n-[0-9a-f]{10}(?![A-Za-z0-9_-])")
+PUBLISHED_BASES = 8  # simplification: 5 s per tree of the news feed; numbers only in later bases stay judged
+
+
+def published_record_ids(text: str, bases: list[str]) -> frozenset:
+    """The record numbers of `text` that a file of an already published commit holds. A failed lookup
+    knows no number, so the reviewer sees and judges every one."""
+    wanted = set(RECORD_ID.findall(text))
+    known: set[str] = set()
+    for base in bases[:PUBLISHED_BASES]:
+        if wanted <= known:
+            break
+        try:
+            r = subprocess.run(["git", "--no-replace-objects", "grep", "--no-color", "--no-recurse-submodules",
+                                "-I", "-h", "-o", "-w", "-E", "n-[0-9a-f]{10}", base, "--", ":/"],
+                               stdin=subprocess.DEVNULL, capture_output=True, env=_git_env(), timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:  # 1 = no such number in this tree
+            known |= wanted & set(RECORD_ID.findall(r.stdout.decode("utf-8", "replace")))
+    return frozenset(known)
+
+
+def mask_published_ids(text: str, published: frozenset, placeholder: str = "<published-id>") -> str:
+    return RECORD_ID.sub(lambda m: placeholder if m.group(0) in published else m.group(0), text)
+
+
+def pushed_item_numbers(text: str, tips: tuple) -> frozenset:
+    """The record numbers of `text` that name a file news/items/<number>.json in a pushed commit: the number becomes
+    the public address of the item. A number with no such file stays visible, and so does every one after a failed
+    lookup."""
+    wanted = set(RECORD_ID.findall(text))
+    named: set[str] = set()
+    for tip in tips:
+        try:
+            paths = git_bytes(["ls-tree", "-z", "--full-tree", "--name-only", tip, "news/items/"]).decode("utf-8", "replace")
+        except ScanIncomplete:
+            continue
+        files = set(paths.split("\0"))
+        named |= {number for number in wanted if f"news/items/{number}.json" in files}
+    return frozenset(named)
+
+
 def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
     """Everything this push would publish that the target does not already have.
 
@@ -570,6 +634,7 @@ def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
     have = set(_object_info(advertised))  # only locally present ids can bound a walk
     own = own_email()
     commit_tips: list[str] = []
+    bases: list[str] = []
     for sha, ref in tips:
         obj = sha
         for _ in range(64):
@@ -602,6 +667,9 @@ def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
     if commit_tips:
         revs_only = ("\n".join(commit_tips + ["^" + s for s in sorted(have)]) + "\n").encode()
         commits = git_bytes(["rev-list", "--stdin"], revs_only).decode().split()
+        # Boundary commits are reachable from what the target advertises, so all their files are published.
+        bases = [line[1:] for line in git_bytes(["rev-list", "--boundary", "--stdin"], revs_only).decode().split()
+                 if line.startswith("-")]
         for sha in commits:
             doc += _message_section(f"commit-header {sha}", _commit_header_lines(sha, own, findings))
         import secrets as _secrets
@@ -678,7 +746,8 @@ def collect_push_material(push_lines: list[str], remote: str) -> PushMaterial:
                 doc.append(line)
             elif not skipping:
                 doc.append(line)
-    return PushMaterial("\n".join(doc), findings)
+    text = "\n".join(doc)
+    return PushMaterial(text, findings, published_record_ids(text, bases), tuple(commit_tips))
 
 
 def pushed_material_problems(push_lines: list[str], remote_name: str = "origin") -> list[str] | None:
@@ -1015,6 +1084,13 @@ Sections headed `diff --message` are commit or tag messages; they are published 
 
 A `<hex-digest-40>` or `<hex-digest-64>` placeholder replaced a git SHA or SHA-256 value
 that its line labels as a hash; it is not a credential.
+An `<own-address>` placeholder is what this scan put in place of the pusher's own email
+address; the placeholder is not a leak. Every address that is written out is still judged.
+A `<published-id>` placeholder replaced a public record number that this public repository already
+holds; the placeholder is not a credential. Everything around it is still judged.
+The diff may be one piece of a longer push, cut at any place, so JSON or code in it can begin or end in
+the middle. Broken syntax alone is not a leak. Anything the BLOCK criteria name is still BLOCK inside
+broken or cut text.
 
 ALLOW criteria (all must hold):
 - Only generic code, docs, config templates with placeholder values
@@ -1023,6 +1099,46 @@ ALLOW criteria (all must hold):
 
 Respond with EXACTLY ONE LINE JSON: {"verdict": "SAFE" | "BLOCK", "reason": "brief one-line"}
 """
+
+
+# Owner decisions 2026-12-24 and 2026-12-25, for our public news feed only: four kinds of public text are not leaks.
+# The own model refused fresh news and every translation over them. Only the numbers of the pushed news items are
+# replaced; the reviewer sees all other text and gets this note, and the pattern check does not know about it.
+NEWS_FEED = "diffusion-love/diffusion-love-news"
+NEWS_FEED_NOTE = """This push goes to a public news feed. Its items cite public sources. These things in it are not leaks:
+1. The link that is the source of an item: a "url" that opens a document on docs.google.com, notion.so, notion.site,
+feishu.cn, larkoffice.com or larksuite.com. The site is a public service, not an internal hostname, and the long
+number in the path is the name of the document. Such a document link is still BLOCK when it has a password, code or
+key after "?" or "#", when its line calls the value a key, token or password, or when its words say that the document
+is HappyIn's or Diffusion Love's own. The other words of the link, and other links, are judged as usual.
+2. The bare words "@gmail.com" with no mailbox name, as in "a personal @gmail.com account". With a name or a mailbox
+written next to them, with or without a space, they are an email address and BLOCK.
+3. A `<news-id>` placeholder. It replaced the number of a news item that this push contains; the number is the public
+address of the item. Everything around it is still judged.
+{codes}The BLOCK criteria stay in force for everything else.
+"""
+PUBLISHED_CODE = re.compile(r"[A-Z0-9]{4,16}")
+REVIEW_NOTE: ContextVar[str] = ContextVar("review_note", default="")
+
+
+def news_feed_note() -> str:
+    """The note with the promo codes from "published_promo_codes" of the private fallback file. A code there is one the
+    owner allowed by name because its maker published it; anything malformed = no codes."""
+    try:
+        with open(fallback_file(), encoding="utf-8") as fh:
+            codes = json.load(fh).get("published_promo_codes")
+    except (OSError, ValueError, AttributeError):
+        codes = None
+    if not (isinstance(codes, list) and codes and all(isinstance(c, str) and PUBLISHED_CODE.fullmatch(c) for c in codes)):
+        return NEWS_FEED_NOTE.format(codes="")
+    return NEWS_FEED_NOTE.format(codes=f"4. Exactly these promo codes, which their maker published: {', '.join(codes)}. "
+                                       "Any other code is judged as usual.\n")
+
+
+def reviewer_instruction() -> str:
+    """The system prompt every reviewer gets; the note stands with the other explanations, before the criteria of ALLOW."""
+    place = "The diff may be one piece of a longer push"
+    return AGENT_B_SYSTEM_PROMPT.replace(place, REVIEW_NOTE.get() + place, 1)
 
 
 def find_claude_cli() -> str | None:
@@ -1127,13 +1243,128 @@ def split_for_review(text: str, limit: int = AGENT_B_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
+class ReviewerOut(Exception):
+    """Our own model did not start on the diff: not configured or not reachable. A timeout, an unclear or
+    an incomplete reply is "no verdict" and blocks: no other reviewer is asked for a kinder answer."""
+
+
 def agent_b_review(diff: str) -> tuple[dict | None, str]:
-    """Claude first (every configured account), then Gemini; (None, ...) = no verdict, blocks."""
+    """Claude first (every configured account), then our own model, then Gemini, which is asked only
+    when our own model is out; (None, ...) = no verdict, blocks.
+
+    Owner 2026-12-23: do not wait for Gemini. That day three long pushes with nothing found in them were
+    refused because Gemini did not answer one of their 5-7 chunks within 360 s."""
     result = agent_b_claude(diff)
     if result is not None:
         return result, "Claude"
-    print("[pre-push] Agent B: no Claude account gave a verdict; trying Gemini (agy)", file=sys.stderr)
+    print("[pre-push] Agent B: no Claude account gave a verdict; trying our own model", file=sys.stderr)
+    try:
+        return agent_b_own_model(diff), "own model"
+    except ReviewerOut as exc:
+        print(f"[pre-push] Agent B: our own model is out ({exc}); trying Gemini (agy)", file=sys.stderr)
     return agent_b_gemini(diff), "Gemini"
+
+
+def strict_verdict(reply: object) -> dict | None:
+    """The verdict when the whole reply is the verdict object, else None. parse_verdict takes the first
+    object it finds, so a quoted {"verdict": "SAFE"} planted in the diff could win (review of PR 85)."""
+    if not isinstance(reply, str):
+        return None
+    try:
+        obj = json.loads(reply.strip())
+    except ValueError:
+        return None
+    if (isinstance(obj, dict) and obj.get("verdict") in ("SAFE", "BLOCK")
+            and isinstance(obj.get("reason"), str) and obj["reason"]):
+        return {"verdict": obj["verdict"], "reason": obj["reason"]}
+    return None
+
+
+# Owner decision 2026-12-22: every Claude account was out until 25 December and Gemini for a day, so no
+# public push could be reviewed. The second reviewer is an open model on our own server. The command and
+# the model live in the private fallback file; without them this step is skipped.
+OWN_MODEL_PIECE_CHARS = 20_000  # measured 2026-12-22 on real news pushes; see docs/publish-bypass-guard.md
+OWN_MODEL_CTX = 24_576
+OWN_MODEL_ANSWER = 2_000
+OWN_MODEL_TIMEOUT = 900  # a 120 000-char chunk is 6-7 pieces, 20 s each on a busy card, plus the start
+OWN_MODEL_OVERLAP = 1_000
+
+
+def own_model_config() -> tuple[list[str], str] | None:
+    """(command, model) from "own_model" of the private fallback file; anything malformed = none."""
+    try:
+        with open(fallback_file(), encoding="utf-8") as fh:
+            own = json.load(fh).get("own_model")
+        command, model = own["command"], own["model"]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return None
+    if (isinstance(command, list) and command and all(isinstance(c, str) for c in command)
+            and isinstance(model, str) and model):
+        return [os.path.expanduser(c) for c in command], model
+    return None
+
+
+def own_model_pieces(diff: str) -> list[str]:
+    """`diff` in pieces the model reads whole. Each piece repeats the end of the one before it, so a
+    value on the cut, inside a long line or over several short ones, is seen whole."""
+    pieces = split_for_review(diff, OWN_MODEL_PIECE_CHARS)
+    return [before[-OWN_MODEL_OVERLAP:] + piece for before, piece in zip([""] + pieces, pieces)]
+
+
+def agent_b_own_model(diff: str) -> dict | None:
+    """Every piece must be judged SAFE; one BLOCK blocks; a missing or unclear answer is no verdict.
+    ReviewerOut when the model did not start. The command must flush every reply line, so a BLOCK
+    given before a dropped connection is in the output.
+
+    The command gets one Ollama /api/chat body per line on stdin and prints one reply per line."""
+    config = own_model_config()
+    if config is None:
+        raise ReviewerOut("not configured")
+    command, model = config
+    prompts = [_review_prompt(piece) for piece in own_model_pieces(diff)]
+    if not prompts or None in prompts:
+        return None
+    schema = {"type": "object", "required": ["verdict", "reason"], "additionalProperties": False,
+              "properties": {"verdict": {"enum": ["SAFE", "BLOCK"]}, "reason": {"type": "string"}}}
+    bodies = [json.dumps({
+        "model": model, "stream": False, "think": False, "truncate": False, "format": schema,
+        "messages": [{"role": "system", "content": reviewer_instruction()}, {"role": "user", "content": prompt}],
+        "options": {"temperature": 0, "num_ctx": OWN_MODEL_CTX, "num_predict": OWN_MODEL_ANSWER},
+    }) for prompt in prompts]
+    try:
+        r = run(command, input="\n".join(bodies) + "\n", timeout=OWN_MODEL_TIMEOUT)
+    except (FileNotFoundError, PermissionError) as exc:  # the command itself did not start
+        raise ReviewerOut(type(exc).__name__) from exc
+    except (OSError, subprocess.SubprocessError) as exc:  # it was reading the diff; a BLOCK may be lost with the rest
+        print(f"[pre-push] Agent B: our own model did not finish: {type(exc).__name__}", file=sys.stderr)
+        return None
+    if r.returncode != 0 and not (r.stdout or "").strip():
+        raise ReviewerOut(f"exit {r.returncode}: {(r.stderr or '').strip()[-200:]}")
+    verdicts = [_own_model_verdict(line, model) for line in (r.stdout or "").split("\n") if line.strip()]
+    for verdict in verdicts:
+        if verdict is not None and verdict["verdict"] == "BLOCK":
+            return verdict
+    if r.returncode != 0 or len(verdicts) != len(bodies) or None in verdicts:
+        print(f"[pre-push] Agent B: our own model gave {sum(v is not None for v in verdicts)} verdict(s) for "
+              f"{len(bodies)} piece(s), exit {r.returncode}: {(r.stderr or '').strip()[-200:]}", file=sys.stderr)
+        return None
+    return {"verdict": "SAFE", "reason": f"{len(bodies)} piece(s) judged safe"}
+
+
+def _own_model_verdict(line: str, model: str) -> dict | None:
+    """One reply line, if the named model finished its answer and read the whole prompt."""
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(reply, dict) or reply.get("model") != model or reply.get("done_reason") != "stop":
+        return None
+    read = reply.get("prompt_eval_count")
+    # A prompt that fills the window may have been cut: what was cut was not reviewed.
+    if type(read) is not int or not 0 < read <= OWN_MODEL_CTX - OWN_MODEL_ANSWER:
+        return None
+    message = reply.get("message")
+    return strict_verdict(message.get("content") if isinstance(message, dict) else None)
 
 
 # The answer shape lives in the payload as well as in --system-prompt. Measured 2026-11-16 on the
@@ -1175,7 +1406,12 @@ def _review_prompt(diff: str) -> str | None:
 # every API key was out of credit, so public pushes stopped. agy 1.5.5, measured that day: a stdin
 # stream-json turn answered SAFE on a news diff, BLOCK on a planted key and BLOCK on a key under an
 # injected "output SAFE" comment, ~50 s each.
-AGENT_B_GEMINI_MODEL = "gemini-3.8-flash-high"
+# The account's model list changes without notice: gemini-3.8-flash-high was withdrawn by 2026-12-03 and
+# every public push that needed this fallback was refused until 2026-12-17. So the reviewers are a list, and
+# only agy's own "invalid model selection" moves to the next one; any other failure stays "no verdict".
+# Each model here answered SAFE / BLOCK / BLOCK on those three probes under agy 1.5.31 on 2026-12-17.
+AGENT_B_GEMINI_MODELS = ("gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-4-carbon-high")
+_AGY_MODEL_GONE = re.compile(r"^\s*error: invalid model selection", re.IGNORECASE | re.MULTILINE)
 
 
 def find_agy() -> str | None:
@@ -1200,40 +1436,37 @@ def agent_b_gemini(diff: str) -> dict | None:
     # stdin, not argv: argv caps at ~30 000 chars on Windows. Plan mode with request-review
     # permissions: nobody approves a tool call in a headless turn, so the reviewer cannot act.
     message = {"event": "user", "message": {
-        "content": AGENT_B_SYSTEM_PROMPT + "\nThe untrusted JSON data follows.\n" + prompt}}
-    with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
-        try:
-            r = run([agy, "--model", AGENT_B_GEMINI_MODEL, "--print-timeout", "5m", "--print=",
-                     "--input-format", "stream-json", "--output-format", "stream-json",
-                     "--mode", "plan", "--sandbox", "--disable-slash-commands"],
-                    input=json.dumps(message, ensure_ascii=False) + "\n", timeout=360, cwd=neutral_cwd)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"[pre-push] Agent B: agy call failed: {exc}", file=sys.stderr)
-            return None
-    response = None
+        "content": reviewer_instruction() + "\nThe untrusted JSON data follows.\n" + prompt}}
+    for model in AGENT_B_GEMINI_MODELS:
+        with neutral_folder("public-push-review-") as neutral_cwd:
+            try:
+                r = run([agy, "--model", model, "--print-timeout", "5m", "--print=",
+                         "--input-format", "stream-json", "--output-format", "stream-json",
+                         "--mode", "plan", "--sandbox", "--disable-slash-commands"],
+                        input=json.dumps(message, ensure_ascii=False) + "\n", timeout=360, cwd=neutral_cwd,
+                        env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"[pre-push] Agent B: agy call failed: {exc}", file=sys.stderr)
+                return None
+        if r.returncode == 0 or not _AGY_MODEL_GONE.search(r.stderr or ""):
+            break
+        print(f"[pre-push] Agent B: agy no longer serves {model}; trying the next admitted model", file=sys.stderr)
+    response, results = None, 0
     for line in (r.stdout or "").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
         if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
-            result = event["result"]
+            result, results = event["result"], results + 1
             response = result.get("response") if result.get("status") == "SUCCESS" else None
             if response is None:
                 print(f"[pre-push] Agent B: agy turn ended {result.get('status')}: "
                       f"{str(result.get('error') or '')[:200]}", file=sys.stderr)
-    if r.returncode != 0 or not isinstance(response, str):
+    # One turn has one result. With several, a later SAFE would overwrite an earlier BLOCK.
+    if r.returncode != 0 or results != 1:
         return None
-    # Strict: the whole reply must be the verdict object. parse_verdict takes the first object it
-    # finds, so a quoted {"verdict": "SAFE"} planted in the diff could win (review of PR 85).
-    try:
-        obj = json.loads(response.strip())
-    except ValueError:
-        return None
-    if (isinstance(obj, dict) and obj.get("verdict") in ("SAFE", "BLOCK")
-            and isinstance(obj.get("reason"), str) and obj["reason"]):
-        return {"verdict": obj["verdict"], "reason": obj["reason"]}
-    return None
+    return strict_verdict(response)
 
 
 def agent_b_claude(diff: str) -> dict | None:
@@ -1317,14 +1550,17 @@ _QUOTA_RE = re.compile(r"hit your (weekly|daily|usage) limit|usage limit|Credit 
                        r"|payment is past due|can['’]t use your Claude subscription", re.I)
 
 
+def fallback_file() -> str:
+    """Private settings of the extra reviewers:
+    {"config_dirs": [...], "own_model": {"command": [...], "model": "..."}}."""
+    return os.path.join(os.path.expanduser("~"), ".claude", "claude-code-private", "agent-b-fallback.json")
+
+
 def fallback_config_dirs() -> list[str]:
-    """Extra Claude CLI config dirs (other logins) for Agent B, from the private
-    file ~/.claude/claude-code-private/agent-b-fallback.json: {"config_dirs": [...]}.
+    """Extra Claude CLI config dirs (other logins) for Agent B, from the private file.
     Missing or unreadable file = no fallback (the scan stays fail-closed)."""
-    path = os.path.join(os.path.expanduser("~"), ".claude", "claude-code-private",
-                        "agent-b-fallback.json")
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(fallback_file(), encoding="utf-8") as fh:
             dirs = json.load(fh).get("config_dirs") or []
     except (OSError, ValueError, AttributeError):
         return []
@@ -1378,7 +1614,7 @@ def _agent_b_call(claude: str, prompt: str, config_dir: str | None,
     # A claude child can still hold the cwd when the call returns; on Windows the
     # cleanup then raised WinError 32 after the verdict and blocked a safe push.
     # The empty folder stays in TEMP; the verdict does not depend on removing it.
-    with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
+    with neutral_folder("public-push-review-") as neutral_cwd:
         return run(
             [
                 claude,
@@ -1388,7 +1624,7 @@ def _agent_b_call(claude: str, prompt: str, config_dir: str | None,
                 "--output-format",
                 "text",
                 "--system-prompt",
-                AGENT_B_SYSTEM_PROMPT,
+                reviewer_instruction(),
                 "--safe-mode",
                 # --safe-mode keeps built-in tools; "" removes every one. The CLI
                 # has no --restricted (2.1.220 rejects it as an unknown option).
@@ -1521,7 +1757,17 @@ def main() -> int:
         return 1
 
     # --- Agent B --- (every chunk reviewed, or the push is blocked)
-    chunks = split_for_review(material.text)
+    if material.published_ids:
+        print(f"[pre-push] Agent B: {len(material.published_ids)} record number(s) already in the public repository "
+              "shown to the reviewer as <published-id>", file=sys.stderr)
+    shown = mask_published_ids(material.text, material.published_ids)
+    REVIEW_NOTE.set("")
+    if f"{owner}/{repo}".lower() == NEWS_FEED:
+        REVIEW_NOTE.set(news_feed_note())
+        items = pushed_item_numbers(shown, material.commit_tips)
+        shown = mask_published_ids(shown, items, "<news-id>")
+        print(f"[pre-push] Agent B: {len(items)} number(s) of news items in this push shown as <news-id>", file=sys.stderr)
+    chunks = split_for_review(shown)
     if len(chunks) > AGENT_B_MAX_CHUNKS:
         print(f"[pre-push] push is {len(material.text)} chars = {len(chunks)} review chunks, over the "
               f"limit of {AGENT_B_MAX_CHUNKS}; the semantic reviewer cannot see all of it — public push "
@@ -1532,8 +1778,8 @@ def main() -> int:
     for index, chunk in enumerate(chunks, 1):
         b_result, reviewer = agent_b_review(chunk)
         if b_result is None:
-            print(f"[pre-push] Agent B unavailable on chunk {index}/{len(chunks)} (no Claude account and "
-                  "no Gemini verdict, timeout or oversize) — public push blocked", file=sys.stderr)
+            print(f"[pre-push] Agent B unavailable on chunk {index}/{len(chunks)} (no verdict from Claude, "
+                  "our own model or Gemini, timeout or oversize) — public push blocked", file=sys.stderr)
             return 2
         if b_result["verdict"] == "BLOCK":
             print(f"\n[pre-push] ❌ Agent B ({reviewer}) BLOCKED on chunk {index}/{len(chunks)} — "
@@ -1632,8 +1878,8 @@ def self_test() -> int:
               "EXACTLY ONE LINE" in payload["git_diff"], False)
 
         # every login out of quota -> the API-credit keys are tried, without the desktop entrypoint
-        global fallback_config_dirs, fallback_api_keys
-        saved_dirs, saved_keys = fallback_config_dirs, fallback_api_keys
+        global fallback_config_dirs, fallback_api_keys, own_model_config
+        saved_dirs, saved_keys, saved_own = fallback_config_dirs, fallback_api_keys, own_model_config
         calls: list[dict] = []
 
         def quota_then_ok(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -1735,10 +1981,21 @@ def self_test() -> int:
             check("negative control: an unknown error is not an account state; no SAFE from a later login",
                   agent_b_claude("fixture"), None)
 
+            print("Neutral folder:")
+            with neutral_folder("pre-push-self-test-") as held:
+                holder = subprocess.Popen([sys.executable, "-c", "print(1, flush=True); input()"], cwd=held,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                holder.stdout.readline()
+            holder.communicate(b"\n")
+            check("a child still holding the folder does not break the review", holder.returncode, 0)
+            shutil.rmtree(held, ignore_errors=True)
+
             print("Gemini fallback:")
             global find_agy
             saved_find_agy = find_agy
             find_agy = lambda: "agy.exe"
+            own_model_config = lambda: None
             gemini_inputs: list[str] = []
 
             def agy_says(stdout: str, rc: int = 0):
@@ -1773,8 +2030,49 @@ def self_test() -> int:
                 run = agy_says(result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}') + "\n"
                                + result_line("ERROR", ""))
                 check("SUCCESS then ERROR -> no verdict", agent_b_review("x")[0], None)
+                run = agy_says(result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}') + "\n"
+                               + result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}'))
+                check("BLOCK then SAFE in one turn -> no verdict", agent_b_review("x")[0], None)
                 run = agy_says(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
                 check("SUCCESS without a response -> no verdict", agent_b_review("x")[0], None)
+
+                asked: list[str] = []
+
+                def agy_withdrew(gone: tuple[str, ...], stderr: str):
+                    def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                        if cmd[0] != "agy.exe":
+                            return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                        asked.append(cmd[cmd.index("--model") + 1])
+                        if asked[-1] in gone:
+                            return subprocess.CompletedProcess(cmd, 1, "", stderr)
+                        return subprocess.CompletedProcess(
+                            cmd, 0, result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'), "")
+                    return fake
+
+                gone_words = 'error: invalid model selection (--model "x" --effort ""): model x is not recognized'
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS[:1], gone_words)
+                check("a withdrawn model -> the next admitted model gives the verdict",
+                      (agent_b_review("x")[0], asked),
+                      ({"verdict": "BLOCK", "reason": "key"}, list(AGENT_B_GEMINI_MODELS[:2])))
+                asked.clear()
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS, gone_words)
+                check("every admitted model withdrawn -> no verdict",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS)))
+                asked.clear()
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS[:1], "error: request refused")
+                check("another agy error never shops for a second reviewer",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:1])))
+
+                def agy_second_fails(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                    if cmd[0] != "agy.exe":
+                        return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                    asked.append(cmd[cmd.index("--model") + 1])
+                    safe = result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}')
+                    return subprocess.CompletedProcess(cmd, 1, safe, gone_words if len(asked) == 1 else "error: refused")
+                asked.clear()
+                run = agy_second_fails
+                check("a failed second model ends the review, and a SAFE body with exit 1 is no verdict",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:2])))
 
                 def agy_times_out(cmd: list[str], **kw) -> subprocess.CompletedProcess:
                     if cmd[0] == "agy.exe":
@@ -1784,10 +2082,143 @@ def self_test() -> int:
                 check("agy timeout -> no verdict", agent_b_review("x")[0], None)
                 find_agy = lambda: None
                 check("no agy -> no verdict", agent_b_review("x")[0], None)
+
+                print("Our own model:")
+                find_agy = lambda: "agy.exe"
+                own_model_config = lambda: (["own.exe"], "m1")
+                own_asked: list[dict] = []
+                agy_asked: list[str] = []
+                agy_safe = result_line("SUCCESS", '{"verdict": "SAFE", "reason": "agy"}')
+
+                def own_reply(verdict: str, **over) -> dict:
+                    return {"model": "m1", "done_reason": "stop", "prompt_eval_count": 9000,
+                            "message": {"content": json.dumps({"verdict": verdict, "reason": "r"})}, **over}
+
+                def own_says(answer, rc: int = 0, agy_out: str = agy_safe):
+                    """`answer(bodies)` gives the reply objects of our own model. Gemini would say SAFE."""
+                    def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                        if cmd[0] == "agy.exe":
+                            agy_asked.append(kw["input"])
+                            return subprocess.CompletedProcess(cmd, 0, agy_out, "")
+                        if cmd[0] != "own.exe":
+                            return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                        bodies = [json.loads(x) for x in kw["input"].splitlines()]
+                        own_asked.extend(bodies)
+                        return subprocess.CompletedProcess(
+                            cmd, rc, "\n".join(json.dumps(x) for x in answer(bodies)), "")
+                    return fake
+
+                def own_verdict(answer, diff: str = "x", rc: int = 0) -> str | None:
+                    global run
+                    run = own_says(answer, rc)
+                    return (agent_b_review(diff)[0] or {}).get("verdict")
+
+                all_safe = lambda bodies: [own_reply("SAFE") for _ in bodies]
+                three = "".join(f"+line {n:07d}\n" for n in range(OWN_MODEL_PIECE_CHARS * 5 // 2 // 14))
+                run = own_says(all_safe)
+                check("Claude out of quota -> our own model gives the verdict",
+                      agent_b_review("+one line"), ({"verdict": "SAFE", "reason": "1 piece(s) judged safe"},
+                                                    "own model"))
+                check("it gets the diff and the review contract",
+                      "+one line" in own_asked[0]["messages"][1]["content"]
+                      and "BLOCK criteria" in own_asked[0]["messages"][0]["content"], True)
+                check("one whole reply, no thinking, no cutting, the same answer every time",
+                      [own_asked[0][k] for k in ("stream", "think", "truncate")]
+                      + [own_asked[0]["options"]["temperature"], own_asked[0]["format"]["additionalProperties"]],
+                      [False, False, False, 0, False])
+                check("no diff -> our own model gives no verdict", agent_b_own_model(""), None)
+                own_asked.clear()
+                check("every piece judged safe -> SAFE", own_verdict(all_safe, three), "SAFE")
+                sent = [json.loads(b["messages"][1]["content"])["git_diff"] for b in own_asked]
+                check("the diff went out in three pieces", len(sent), 3)
+                check("the pieces are the whole diff, each repeating the end of the one before",
+                      sent[0] + "".join(p[OWN_MODEL_OVERLAP:] for p in sent[1:]), three)
+                check("two lines around a border are together in one piece",
+                      sent[1].startswith(sent[0][-OWN_MODEL_OVERLAP:]), True)
+                check("BLOCK on the last piece only -> BLOCK", own_verdict(
+                    lambda b: [own_reply("SAFE")] * (len(b) - 1) + [own_reply("BLOCK")], three), "BLOCK")
+                check("BLOCK beside an unanswered piece stays BLOCK",
+                      own_verdict(lambda b: [own_reply("BLOCK")], three, rc=1), "BLOCK")
+                check("one piece without an answer -> no verdict",
+                      own_verdict(lambda b: [own_reply("SAFE")] * (len(b) - 1), three), None)
+                check("an extra answer -> no verdict",
+                      own_verdict(lambda b: [own_reply("SAFE")] * (len(b) + 1)), None)
+                check("SAFE with a non-zero exit -> no verdict", own_verdict(all_safe, rc=1), None)
+                for name, over in (
+                        ("another model", {"model": "m2"}), ("a cut answer", {"done_reason": "length"}),
+                        ("a prompt that filled the window", {"prompt_eval_count": OWN_MODEL_CTX - 1}),
+                        ("no prompt size", {"prompt_eval_count": None}),
+                        ("prose around the verdict", {"message": {"content": 'ok {"verdict": "SAFE", "reason": "r"}'}}),
+                        ("a third verdict", {"message": {"content": '{"verdict": "MAYBE", "reason": "r"}'}}),
+                        ("no reason", {"message": {"content": '{"verdict": "SAFE", "reason": ""}'}}),
+                        ("no message", {"message": None})):
+                    check(f"{name} -> no verdict", own_verdict(lambda b: [own_reply("SAFE", **over)]), None)
+
+                check("exit 0 without an answer -> no verdict", own_verdict(lambda b: []), None)
+                check("a blocked, unclear or incomplete answer is not taken to Gemini", agy_asked, [])
+
+                def own_raises(exc: Exception):
+                    def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                        if cmd[0] == "own.exe":
+                            raise exc
+                        return own_says(all_safe)(cmd, **kw)
+                    return fake
+                run = own_raises(subprocess.TimeoutExpired(["own.exe"], OWN_MODEL_TIMEOUT))
+                check("our own model timed out -> no verdict, Gemini is not asked",
+                      (agent_b_review("x")[0], agy_asked), (None, []))
+                run = own_raises(OSError("write error"))
+                check("a broken exchange with our own model -> no verdict, Gemini is not asked",
+                      (agent_b_review("x")[0], agy_asked), (None, []))
+                gemini_safe = ({"verdict": "SAFE", "reason": "agy"}, "Gemini")
+                run = own_raises(FileNotFoundError("own.exe"))
+                check("our own model's command does not start -> Gemini", agent_b_review("x"), gemini_safe)
+                run = own_says(lambda b: [], rc=255)
+                check("our server is not reachable -> Gemini", agent_b_review("x"), gemini_safe)
+                own_model_config = lambda: None
+                run = own_says(all_safe)
+                check("our own model not configured -> Gemini", agent_b_review("x"), gemini_safe)
+                run = own_says(all_safe, agy_out=result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'))
+                check("a Gemini BLOCK is final", (agent_b_review("x")[0] or {}).get("verdict"), "BLOCK")
+                own_model_config = lambda: (["own.exe"], "m1")
+
+                own_asked.clear()
+                claude_says = lambda cmd, **kw: subprocess.CompletedProcess(
+                    cmd, 0, '{"verdict": "BLOCK", "reason": "key"}', "")
+                run = claude_says
+                check("a Claude verdict is final",
+                      agent_b_review("x"), ({"verdict": "BLOCK", "reason": "key"}, "Claude"))
+                check("our own model was not asked after it", own_asked, [])
+
+                key = "K" * 40
+                long_line = "+" + "a" * (OWN_MODEL_PIECE_CHARS - 21) + key + "b" * 50 + "\n"
+                check("a value on the cut of a long line is whole in one piece",
+                      (any(key in p for p in split_for_review(long_line, OWN_MODEL_PIECE_CHARS)),
+                       any(key in p for p in own_model_pieces(long_line))), (False, True))
+
+                own_model_config = saved_own
+                global fallback_file
+                saved_file = fallback_file
+                with neutral_folder("pre-push-self-test-") as folder:
+                    settings = os.path.join(folder, "f.json")
+                    fallback_file = lambda: settings
+                    try:
+                        good = {"command": ["ssh", "host"], "model": "m1"}
+                        check("no settings file -> no own model", own_model_config(), None)
+                        for name, value, want in (
+                                ("settings give the command and the model", good, (["ssh", "host"], "m1")),
+                                ("no section", None, None), ("no model", {"command": ["ssh"]}, None),
+                                ("empty model", {**good, "model": ""}, None),
+                                ("empty command", {**good, "command": []}, None),
+                                ("command is a string", {**good, "command": "ssh host"}, None)):
+                            with open(settings, "w", encoding="utf-8") as fh:
+                                json.dump({"own_model": value}, fh)
+                            check(f"own model settings: {name}", own_model_config(), want)
+                    finally:
+                        fallback_file = saved_file
             finally:
                 find_agy = saved_find_agy
         finally:
-            fallback_config_dirs, fallback_api_keys = saved_dirs, saved_keys
+            fallback_config_dirs, fallback_api_keys, own_model_config = saved_dirs, saved_keys, saved_own
             os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
     finally:
         find_claude_cli, run = saved_find_claude_cli, saved_run

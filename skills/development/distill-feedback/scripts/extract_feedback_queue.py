@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import datetime as _dt
 from pathlib import Path
@@ -58,8 +59,39 @@ def pending_sessions() -> list[dict]:
     return out
 
 
+# Text the harness puts in the user role. Older transcripts have no `origin`
+# field, so the prefix is the only signal there.
+MACHINE_PREFIXES = (
+    "This session is being continued from a previous conversation",
+    "[Request interrupted by user",
+    "Stop hook feedback:",
+    "Another Claude session sent a message:",
+    "[SYSTEM NOTIFICATION",
+    "Caveat: The messages below were generated",
+)
+# Only kinds seen carrying machine text; an unknown kind is kept, because a lost
+# correction costs more than one extra turn for the distill pass to skip.
+MACHINE_ORIGIN_KINDS = {"peer", "plugin"}  # observed in 25 transcripts, 2026-12-04
+MACHINE_PREFIX_RE = re.compile(r"^The [\w .-]{1,40} plugin sent a message:")
+
+
+def is_machine_turn(obj: dict, text: str) -> bool:
+    """True for user-role entries the harness wrote, not the owner.
+
+    Measured 2026-12-04 on 16 queued sessions: 269 of 356 extracted "user turns"
+    were hook feedback, compaction summaries and session-to-session messages,
+    so the distill pass spent most of its budget on machine text.
+    """
+    if obj.get("isMeta") or obj.get("isCompactSummary"):
+        return True
+    origin = obj.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") in MACHINE_ORIGIN_KINDS:
+        return True
+    return text.startswith(MACHINE_PREFIXES) or bool(MACHINE_PREFIX_RE.match(text))
+
+
 def extract_user_turns(transcript_path: str) -> list[str]:
-    """Pull genuine human turns (skip tool_result echoes / summaries / empties)."""
+    """Pull genuine human turns (skip tool_result echoes / summaries / harness text / empties)."""
     if not transcript_path:
         return []
     p = Path(transcript_path)
@@ -95,8 +127,8 @@ def extract_user_turns(transcript_path: str) -> list[str]:
         else:
             text = content if isinstance(content, str) else ""
         text = text.strip()
-        # Skip slash-command envelopes and system-reminder-only turns.
-        if text and not text.startswith("<"):
+        # Skip slash-command envelopes, system-reminder-only turns and harness text.
+        if text and not text.startswith("<") and not is_machine_turn(obj, text):
             turns.append(text)
     return turns
 
@@ -153,11 +185,19 @@ def _self_test() -> int:
                 json.dumps({"type": "user", "message": {"role": "user", "content": "do X"}}),
                 json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "z"}]}}),
                 json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "no, do Y"}]}}),
+                json.dumps({"type": "user", "isMeta": True, "message": {"role": "user", "content": "Stop hook feedback: x"}}),
+                json.dumps({"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "summary"}}),
+                json.dumps({"type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": "from a session"}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": "This session is being continued from a previous conversation ..."}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": "The demo plugin sent a message: x"}}),
+                json.dumps({"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "always use Z"}}),
+                json.dumps({"type": "user", "origin": {"kind": "keyboard"}, "message": {"role": "user", "content": "unknown kind is kept"}}),
             ]
         ),
         encoding="utf-8",
     )
-    assert extract_user_turns(str(tx)) == ["do X", "no, do Y"], "extract human turns only"
+    got = extract_user_turns(str(tx))
+    assert got == ["do X", "no, do Y", "always use Z", "unknown kind is kept"], f"extract human turns only: {got}"
     FEEDBACK_DIR = tmp
     QUEUE_PATH = tmp / "queue.jsonl"
     PROCESSED_PATH = tmp / "processed.jsonl"
