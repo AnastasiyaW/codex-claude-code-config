@@ -124,6 +124,27 @@ task-instructions-precede-skill-methodology: true
 The last line matters: the task you gave outranks the skill's method. A skill can shape
 how the work is done, never shrink or redirect what was asked.
 
+### Local routes that do not ship here
+
+Some routes belong to one machine: a private product's skills, a local skill set. They
+cannot live in this public router, yet a delegated child needs them as much as the parent.
+`agent-skill-contract` therefore reads an optional manifest of **route providers**:
+
+```json
+{"providers": ["~/.claude/private-hooks/my-router.py"]}
+```
+
+- Location: `~/.claude/skill-route-providers.json`, or the path in
+  `AGENT_SKILL_ROUTE_PROVIDERS` (`~` is expanded; an empty value turns providers off; the test suite does
+  this so it checks only the shipped routes).
+- Each provider module exposes `detect_keywords(text, *, profile)` and returns the same
+  items as `keyword-skill-router` (`skill`, `description`, `refs`, `required`, or
+  `unavailable_skill`). Its matches join the shipped ones before the contract is rendered,
+  so the CLI and the hook select the same skills.
+- No manifest means no providers. A manifest that exists but cannot be read, a provider
+  that cannot be loaded, raises, or returns the wrong shape **blocks** the delegation with
+  the reason (CLI exit code 2). A broken provider never passes as "no match".
+
 ## What was broken, and is not any more
 
 Wiring the announcement above was also an audit. Running each skill's own promised

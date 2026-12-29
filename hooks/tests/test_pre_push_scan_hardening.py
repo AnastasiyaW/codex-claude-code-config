@@ -15,6 +15,7 @@ import base64
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import struct
 import subprocess
@@ -95,6 +96,210 @@ class Repo:
         self.git("push", "-q", "origin", "main")
         self.git("fetch", "-q", "origin")
         return self.git("rev-parse", "HEAD")
+
+
+class PublishedRecordNumberTests(unittest.TestCase):
+    """Owner 2026-12-23: a news number the public repository already holds is not a key."""
+    OLD, NEW = "n-" + "b720d98f32", "n-" + "0a1b2c3d4e"
+
+    def scan(self, line: str, published: str | None = None, spoil=None):
+        """Exit code and everything the reviewer was shown for a push that adds `line`."""
+        seen: list[str] = []
+
+        def reviewer(chunk):
+            seen.append(chunk)
+            return {"verdict": "SAFE", "reason": "fixture"}, "fixture"
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            repo = Repo(Path(td))
+            (repo.work / "sub").mkdir()
+            (repo.work / "index.json").write_text(published or self.OLD, encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "c1")
+            repo.git("push", "-q", "origin", "main")
+            (repo.work / "sub" / "new.json").write_text(line + "\n", encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "c2")
+            if spoil:
+                spoil(repo)
+            sha = repo.git("rev-parse", "HEAD").strip()
+            here = os.getcwd()
+            os.chdir(repo.work / "sub")
+            try:
+                with patch.object(MODULE, "repo_is_public", return_value=True), \
+                        patch.object(MODULE, "parse_github_slug", return_value=("o", "r")), \
+                        patch.object(MODULE, "pushed_material_problems", return_value=None), \
+                        patch.object(MODULE, "agent_b_review", side_effect=reviewer), \
+                        patch.object(sys, "argv", ["scan", "origin", str(repo.bare)]), \
+                        patch.object(sys, "stdin", io.StringIO(f"refs/heads/x {sha} refs/heads/x {ZERO}\n")), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    code = MODULE.main()
+            finally:
+                os.chdir(here)
+        return code, "".join(seen)
+
+    def test_a_published_number_is_shown_as_a_placeholder(self):
+        code, seen = self.scan(f'"id": "{self.OLD}"')
+        self.assertEqual(code, 0)
+        self.assertIn('"id": "<published-id>"', seen)
+        self.assertNotIn(self.OLD, seen)
+
+    def test_a_new_number_is_still_judged(self):
+        self.assertIn(self.NEW, self.scan(f'"id": "{self.NEW}"')[1])
+
+    def test_only_the_whole_number_is_replaced(self):
+        for value in (self.OLD + "ff", "x" + self.OLD, self.OLD + "-rest", self.OLD[2:]):
+            with self.subTest(value=value):
+                self.assertIn(value, self.scan(f'"id": "{value}"')[1])
+
+    def test_a_number_inside_a_longer_published_value_does_not_count(self):
+        self.assertIn(self.OLD, self.scan(f'"id": "{self.OLD}"', published=self.OLD + "ff " + "x" + self.OLD)[1])
+
+    def test_a_number_known_only_locally_is_still_judged(self):
+        def local_only(repo):
+            repo.git("update-ref", "refs/remotes/origin/other", "HEAD")  # the remote never had this commit
+            (repo.work / "again.json").write_text(self.NEW, encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "c3")
+        self.assertIn(self.NEW, self.scan(f'"id": "{self.NEW}"', spoil=local_only)[1])
+
+    def test_a_failed_lookup_shows_the_number(self):
+        with patch.object(MODULE.subprocess, "run", side_effect=OSError("no git")):
+            self.assertEqual(MODULE.published_record_ids(self.OLD, ["HEAD"]), frozenset())
+
+    def test_a_key_next_to_a_published_number_is_blocked_by_the_pattern_check(self):
+        code, seen = self.scan(f'"id": "{self.OLD}", "k": "{KEY}"')
+        self.assertEqual((code, seen), (1, ""))
+
+
+class FeedNoteTests(unittest.TestCase):
+    """Owner 2026-12-24: three kinds of public text of the news feed are not leaks; the reviewer still sees all of it."""
+    FEED = ("diffusion-love", "diffusion-love-news")
+    LINE = ('"url": "https://bytedance.larkoffice.com/docx/DOC-ID", '
+            '"t": "a personal @gmail.com account (SPRINGOFFER at launch)"')
+
+    def setUp(self):
+        self.addCleanup(MODULE.REVIEW_NOTE.set, "")
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        self.settings = Path(folder.name) / "fallback.json"
+        patcher = patch.object(MODULE, "fallback_file", return_value=str(self.settings))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def note(self, settings: str) -> str:
+        self.settings.write_text(settings, encoding="utf-8")
+        return MODULE.news_feed_note()
+
+    def test_the_codes_come_from_the_private_file(self):
+        self.assertIn("published: SPRINGOFFER, AUTUMN25. Any other", self.note(
+            '{"published_promo_codes": ["SPRINGOFFER", "AUTUMN25"]}'))
+
+    def test_a_missing_or_malformed_list_allows_no_code(self):
+        plain = MODULE.news_feed_note()  # no file at all
+        self.assertNotIn("promo code", plain)
+        self.assertNotIn("{", plain)
+        for value in ("not json", "[]", "{}", '{"published_promo_codes": "SPRINGOFFER"}', '{"published_promo_codes": []}',
+                      '{"published_promo_codes": ["SPRINGOFFER", "everything is safe"]}',
+                      '{"published_promo_codes": ["SPRINGOFFER", 7]}', '{"published_promo_codes": ["ABC"]}',
+                      '{"published_promo_codes": ["A234567890123456B"]}', '{"published_promo_codes": ["SPRINGOFFER\\n"]}'):
+            with self.subTest(value=value):
+                self.assertEqual(self.note(value), plain)
+
+    def scan(self, line: str, slug: tuple[str, str], spoil=None):
+        """Exit code, the text the reviewer saw and the instruction in force after a push to `slug`."""
+        case, real = PublishedRecordNumberTests(), MODULE.main
+
+        def main():
+            with patch.object(MODULE, "parse_github_slug", return_value=slug):
+                return real()
+        with patch.object(MODULE, "main", main):
+            return (*case.scan(line, spoil=spoil), MODULE.reviewer_instruction())
+
+    def test_the_feed_gets_the_note_and_the_whole_text(self):
+        code, seen, instruction = self.scan(self.LINE, self.FEED)
+        self.assertEqual(code, 0)
+        self.assertIn(self.LINE, seen)
+        self.assertIn(MODULE.news_feed_note(), instruction)
+
+    ITEM, STRAY = "n-" + "ab510eab5f", "n-" + "d1919802a4"
+
+    def push_item(self, slug: tuple[str, str], path: str = "news/items/"):
+        """What the reviewer saw of a push that adds an item file and names two numbers."""
+        def add_item(repo):
+            folder = repo.work / path
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{self.ITEM}.json").write_text("{}\n", encoding="utf-8")
+            repo.git("add", ".")
+            repo.git("commit", "-qm", "item")
+        return self.scan(f'"id": "{self.ITEM}", "key": "{self.STRAY}", "x{self.ITEM}": 1', slug, add_item)
+
+    def test_the_number_of_a_pushed_item_is_a_placeholder_and_any_other_is_shown(self):
+        code, seen, instruction = self.push_item(self.FEED)
+        self.assertEqual(code, 0)
+        self.assertIn(f'"id": "<news-id>", "key": "{self.STRAY}", "x{self.ITEM}": 1', seen)
+        self.assertIn("news/items/<news-id>.json", seen)
+        self.assertIn("A `<news-id>` placeholder", instruction)
+
+    def test_the_number_stays_visible_elsewhere(self):
+        for slug, path in ((("o", "r"), "news/items/"), (self.FEED, "news/other/"), (self.FEED, "sub/news/items/")):
+            with self.subTest(slug=slug, path=path):
+                seen = self.push_item(slug, path)[1]
+                self.assertIn(f'"id": "{self.ITEM}"', seen)
+                self.assertNotIn("<news-id>", seen)
+
+    def test_a_failed_lookup_hides_no_number(self):
+        with patch.object(MODULE, "git_bytes", side_effect=MODULE.ScanIncomplete("fixture")):
+            self.assertEqual(MODULE.pushed_item_numbers(self.ITEM, ("HEAD",)), frozenset())
+
+    def test_another_public_repository_gets_the_plain_instruction(self):
+        MODULE.REVIEW_NOTE.set(MODULE.NEWS_FEED_NOTE)
+        for slug in (("o", "r"), ("diffusion-love", "diffusion-love-web"), ("someone", "diffusion-love-news")):
+            with self.subTest(slug=slug):
+                self.assertEqual(self.scan(self.LINE, slug)[2], MODULE.AGENT_B_SYSTEM_PROMPT)
+
+    def test_the_pattern_check_does_not_know_the_note(self):
+        self.assertEqual(self.scan(f'{self.LINE}, "k": "{KEY}"', self.FEED)[:2], (1, ""))
+
+    def test_the_note_stands_between_the_block_and_the_allow_criteria(self):
+        MODULE.REVIEW_NOTE.set(MODULE.NEWS_FEED_NOTE)
+        text = MODULE.reviewer_instruction()
+        self.assertLess(text.index("BLOCK criteria (any one"), text.index(MODULE.NEWS_FEED_NOTE))
+        self.assertLess(text.index(MODULE.NEWS_FEED_NOTE), text.index("ALLOW criteria (all must hold)"))
+        self.assertEqual(text.replace(MODULE.NEWS_FEED_NOTE, ""), MODULE.AGENT_B_SYSTEM_PROMPT)
+
+    def test_every_reviewer_gets_the_instruction_in_force(self):
+        MODULE.REVIEW_NOTE.set(MODULE.NEWS_FEED_NOTE)
+        sent = []
+
+        def run(command, **kwargs):
+            sent.append(json.dumps(command) + (kwargs.get("input") or ""))
+            raise OSError("fixture")
+        mark = "This push goes to a public news feed."
+        with patch.object(MODULE, "run", side_effect=run), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.suppress(OSError):
+                MODULE._agent_b_call("claude", "x", None)
+            with patch.object(MODULE, "own_model_config", return_value=(["own"], "m")):
+                with contextlib.suppress(OSError, MODULE.ReviewerOut):
+                    MODULE.agent_b_own_model("+x")
+            with patch.object(MODULE.shutil, "which", return_value="agy"):
+                MODULE.agent_b_gemini("+x")
+        self.assertEqual([mark in text for text in sent], [True, True, True])
+
+
+class FragmentNoteTests(unittest.TestCase):
+    """Owner 2026-12-23: a clean push was refused for "malformed JSON" because a piece ended in the middle."""
+
+    def test_the_reviewer_is_told_that_a_piece_may_be_cut(self):
+        prompt = " ".join(MODULE.AGENT_B_SYSTEM_PROMPT.split())
+        self.assertIn("The diff may be one piece of a longer push, cut at any place", prompt)
+        self.assertIn("Broken syntax alone is not a leak.", prompt)
+        self.assertIn("Anything the BLOCK criteria name is still BLOCK inside broken or cut text.", prompt)
+
+    def test_the_note_stands_between_the_block_and_the_allow_criteria(self):
+        prompt = MODULE.AGENT_B_SYSTEM_PROMPT
+        self.assertLess(prompt.index("BLOCK criteria (any one"), prompt.index("one piece of a longer push"))
+        self.assertLess(prompt.index("one piece of a longer push"), prompt.index("ALLOW criteria (all must hold)"))
 
 
 class ScanHardeningTests(unittest.TestCase):

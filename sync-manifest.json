@@ -68,6 +68,7 @@
         "feature-list-validator.py",
         "coord-claim-guard.py",
         "cyrillic-bash-guard.py",
+        "tool-policy-guard.py",
         "handoff-resume-gate.py",
         "session-feedback-capture.py",
         "feedback-pending-show.py",
