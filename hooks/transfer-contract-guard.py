@@ -218,8 +218,9 @@ def _transfer_kind(command: str) -> tuple[str, str] | None:
         (r"\brclone\s+move\b", "move", "rclone"),
         (r"\brclone\s+sync\b", "sync", "rclone"),
         (r"\brsync\b", "sync", "rsync"),
-        (r"\bscp\b", "copy", "scp"),
-        (r"\bsftp\b", "copy", "sftp"),
+        # A hyphen joined to the word is a name, not the tool: /srv/sftp-uploads.
+        (r"(?<![\w-])scp(?![\w-])", "copy", "scp"),
+        (r"(?<![\w-])sftp(?![\w-])", "copy", "sftp"),
         (r"\bxcopy\b", "copy", "xcopy"),
         (r"\bcopy-item\b", "copy", "powershell"),
         (r"\bmove-item\b", "move", "powershell"),

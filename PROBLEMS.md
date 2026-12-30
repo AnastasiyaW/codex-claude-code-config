@@ -44,7 +44,7 @@ is not a call for a session that only measured which one Claude Code loads.
 `%USERPROFILE%\.claude\hooks\` is outside any git tree. Now 43308 bytes, mtime 2026-10-13,
 sha256 prefix 56f5d9080209fc7b; the wired copy is 35ce545a90d30e62 on main 4940341.
 - No harness registers it: `settings.json` (3 hook entries), `~/.codex/hooks.json` (3) and
-  `claude-code-private/machines/Happyin/{settings,codex-hooks}.json` (3 each) all name
+  the private per-machine `{settings,codex-hooks}.json` (3 each) all name
   `claude-code-config/hooks/root-cause-delivery-guard.py`. The live root-cause-delivery skill in
   `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills` and this repo uses the wired path too.
   The only file reference left is `~/.claude/.skill-trees-backup-2026-08-23/` (a backup).

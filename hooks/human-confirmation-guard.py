@@ -70,6 +70,7 @@ import re
 import shlex
 import stat
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -86,6 +87,7 @@ from backup_swap import (  # noqa: E402
 )
 from safety_common import (  # noqa: E402
     GIT_FORCE_BRANCH_DELETE_PATTERNS,
+    OWNER_ONLY_STEP,
     allow,
     any_match,
     bash_command,
@@ -346,6 +348,23 @@ _CFG = _local_config()
 WORKSHOP_VM_SSH_TARGET = str(_CFG.get("ephemeral_docker_ssh_target") or "")
 SSH_WRAPPER_SCRIPTS = frozenset(
     c for c in (_CFG.get("ssh_wrapper_scripts") or []) if isinstance(c, str) and c.strip("/\\"))
+# Owner 2026-12-18 («поправь хук, разреши docker rm и rmi»): our persistent ssh multiplexer runs
+# `python <mux> run <alias> -- '<cmd>'`; that form is ssh for every rule here. Exact absolute paths (`~` allowed)
+# from the local config: a suffix match would trust any look-alike copy, e.g. /tmp/x/<same suffix> (review 2026-12-18).
+def _abs_script(p: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.expanduser(p.replace("\\", "/"))))
+
+
+def _real_script(p: str) -> str | None:
+    try:
+        return os.path.normcase(str(Path(_abs_script(p)).resolve(strict=True)))
+    except (OSError, RuntimeError):
+        return None
+
+
+SSH_MUX_SCRIPTS = frozenset(
+    r for c in (_CFG.get("ssh_mux_scripts") or [])
+    if isinstance(c, str) and os.path.isabs(os.path.expanduser(c)) and (r := _real_script(c)))
 WORKSHOP_VM_APPROVED_DOCKER_CONTAINERS = frozenset(
     c for c in (_CFG.get("ephemeral_docker_containers") or []) if isinstance(c, str) and c)
 
@@ -355,7 +374,10 @@ def _norm(target: str) -> str:
     m = re.match(r"^/([a-zA-Z])(?=/|$)", s)  # git-bash /d/tmp -> D:/tmp
     if m:
         s = f"{m.group(1).upper()}:{s[2:] or '/'}"
-    return s
+    # review 2026-12-06: "/var//lib/docker" slipped past PROTECTED; a leading "//" stays (UNC check)
+    if re.match(r"^[A-Za-z]:/", s):  # same gap on drives: "C://Windows//System32"
+        return s[:3] + re.sub(r"/{2,}", "/", s[3:]).lstrip("/")
+    return s[:1] + re.sub(r"/{2,}", "/", s[1:]) if s.startswith("/") and not s.startswith("//") else s
 
 
 def _temp_roots() -> list[str]:
@@ -548,7 +570,74 @@ def _probe_cmd(toks: list[str], i: int) -> str | None:
     if (word in {"python", "python3", "py"} and len(toks) == i + 4 and toks[i + 2] == "--cmd"
             and any(script.endswith(s.replace("\\", "/").lower()) for s in SSH_WRAPPER_SCRIPTS)):
         return toks[i + 3]
+    mux = _mux_parts(toks, i)
+    if mux is not None:
+        return mux[1]
     return None
+
+
+MUX_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+# Owner 2026-12-18 («почини хук для путей с обратными слешами»): PowerShell does not escape with a backslash, so
+# `python D:\tools\mux.py run ...` runs that very file there. Bash would run `D:toolsmux.py` instead, so the
+# backslash stays an escape for Bash. Only the local script word is read the PowerShell way: the remote command
+# runs in a POSIX shell, so it keeps POSIX parsing (review of #134). Set by main() from the tool name.
+POWERSHELL_TOOL = False
+PS_SCRIPT_WORD = re.compile(r"(?:[A-Za-z]:|~)\\[A-Za-z0-9_.\\-]+")   # unquoted, nothing PowerShell expands
+PS_PYTHON_WORD = re.compile(r"(?:\S*[\\/])?(?:python3?|py)(?:\.exe)?", re.IGNORECASE)
+
+
+def ps_script_word(segment: str) -> str:
+    """Under PowerShell, a leading `python X:\\...\\script.py` gets its script word written with `/`, which is
+    the file PowerShell runs; everything else in the segment is left as it is."""
+    if POWERSHELL_TOOL:
+        m = re.match(r"(\s*(\S+)\s+)(\S+)(?=\s|$)", segment)
+        if m and PS_PYTHON_WORD.fullmatch(m.group(2)) and PS_SCRIPT_WORD.fullmatch(m.group(3)):
+            return m.group(1) + m.group(3).replace("\\", "/") + segment[m.end():]
+    return segment
+
+
+def split_words(segment: str) -> list[str]:
+    return shlex.split(ps_script_word(segment), posix=True)
+
+
+def _mux_parts(toks: list[str], i: int) -> tuple[str, str] | None:
+    """(alias, remote command) for `python <mux> run <alias> -- <cmd> [2>&1]`, else None. `--script FILE`
+    hides the command, so it is not this form (a delete in it stays unreadable)."""
+    word = toks[i].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") if i < len(toks) else ""
+    script = _abs_script(toks[i + 1]) if i + 1 < len(toks) else ""
+    if (word in {"python", "python3", "py"} and len(toks) >= i + 6 and toks[i + 6:] in ([], ["2>&1"])
+            and toks[i + 2] == "run" and MUX_ALIAS.fullmatch(toks[i + 3]) and toks[i + 4] == "--"
+            and script in SSH_MUX_SCRIPTS):
+        return toks[i + 3], toks[i + 5]
+    return None
+
+
+def _mux_script_trusted(tok: str, segment: str) -> bool:
+    """The script the shell will really run is the configured file (review 2026-12-18): no `..`; `~` only when
+    unquoted in the raw text (a quoted `~` is a folder named `~` in the cwd); the real file must exist and equal
+    its lexical path (no link swapped in)."""
+    if ".." in re.split(r"[\\/]", tok):
+        return False
+    raw = segment.split()
+    if len(raw) < 2 or raw[1] != tok:   # the raw second word is the token itself: no quotes, no escapes
+        return False
+    lexical = _abs_script(tok)   # a relative path stays relative here, so it never equals the real path
+    try:
+        real = os.path.normcase(str(Path(lexical).resolve(strict=True)))
+    except (OSError, RuntimeError):
+        return False
+    return real == lexical and real in SSH_MUX_SCRIPTS
+
+
+def mux_plain(segment: str) -> bool:
+    """The segment is exactly `python <mux> run <alias> -- '<cmd>'`: no wrappers, env or options before it,
+    and the mux script is the trusted file itself."""
+    segment = ps_script_word(segment)
+    try:
+        toks = shlex.split(segment, posix=True)
+    except ValueError:
+        return False
+    return bool(toks) and _mux_parts(toks, 0) is not None and _mux_script_trusted(toks[1], segment)
 
 
 PS_SPACED_PATH = re.compile(r"[A-Za-z]:[\\/][^;|&`$()<>'\"\n]* [^;|&`$()<>'\"\n]*")
@@ -572,6 +661,17 @@ def _cmd_c_body(segment: str) -> str | None:
 
 
 def remote_command(segment: str) -> str | None:
+    """_remote_command, UNPARSED under PowerShell when the segment has any backtick: there `n, `0 ... become
+    real characters (a newline starts a second remote command) that the POSIX parse never sees. Any backtick,
+    not only outside single quotes: quote pairing without PowerShell's rules was bypassed by `"echo \\'`n..."`
+    (review of #134, round 2)."""
+    remote = _remote_command(segment)
+    if remote is not None and POWERSHELL_TOOL and "`" in segment:
+        return UNPARSED
+    return remote
+
+
+def _remote_command(segment: str) -> str | None:
     """The command a `[timeout N] ssh [opts] host CMD` / `tailscale ssh host CMD` segment runs remotely.
 
     A delete sent over ssh is the same delete: review 2026-10-06 found a plain
@@ -582,7 +682,7 @@ def remote_command(segment: str) -> str | None:
     if body is not None:
         return body
     try:
-        toks = shlex.split(segment, posix=True)
+        toks = split_words(segment)
     except ValueError:
         return UNPARSED if re.match(r"\s*(?:\S*/)?(?:tailscale\s+)?ssh(?:\.exe)?\s", segment) else None
     i = 0
@@ -831,6 +931,54 @@ def decide(cmd: str) -> tuple[bool, str | None]:
 # independent review (REJECT): substring naming, relative paths, the agent's own
 # text widening scope, "remove X from file", crash-on-malformed transcript.
 # ---------------------------------------------------------------------------
+# Owner 2026-12-19 (her pasted «удали\n/…/input-fresh-keep» was read as «keep»): a word inside an
+# absolute path is part of a name, not her wording. A token holds path characters only (letters, digits,
+# `. _ - + ~ @ # %`, slashes) and must end at a space, the end, or `,;!?)]»"` and a quote not followed by a
+# letter; a token glued to anything else (`:don't`, `=no`, `—нет`, `(keep)`) is not taken and its words
+# stay hers (reviews PR 136). So «удали /x?» still asks, «удали /x,не трогай /y» still refuses, a path with
+# spaces or brackets leaves its words in (fail closed), and `и/или`, `keep/delete` are not paths.
+PATH_TOKEN = re.compile(r"(?<![\w.:/\\~-])(?:[A-Za-z]:[\\/]|~[\\/]|/)[\w.\-+~@#%/\\]*"
+                        r"(?=$|\s|[,;!?)\]»\"`]|['’](?!\w))")
+# Second and third review PR 136: «удали /srv/y.не трогай», «/srv/y-нет», «/srv/yнет» glue her negation into
+# the token. A Russian refusal word not inside a longer Russian word (so «нейросеть» is a name) is read as
+# hers (fail closed: a folder named «не-трогать» needs another wording); English words such as keep / no
+# joined by `- _ . +` stay names (`input-fresh-keep`, `no-cache`).
+PATH_NEGATION = re.compile(r"(?<![а-яё])(?:не|нет|ни|нельзя|остав\w*|погоди|подожди|стоп)(?![а-яё])",
+                           re.IGNORECASE)
+
+
+class _Folded:
+    """A refusal, hesitation or question pattern. Every such pattern is one of these, so each check reads the
+    text folded by _plain_letters (security review of PR 136: «не\u200bперемещай» passed the checks that read
+    the raw text). Paths and names are never matched against the folded text."""
+
+    def __init__(self, rx: re.Pattern) -> None:
+        self.rx = rx
+
+    def search(self, text: str):
+        # an invisible character read both as a space («не\u200bудаляй») and as nothing («от\u200bбой»)
+        for folded in (_plain_letters(text), _plain_letters(text, joined=True)):
+            hit = self._match(folded)
+            if hit:
+                return hit
+        return None
+
+    def _match(self, text: str):
+        return self.rx.search(text)
+
+
+class _OwnWords(_Folded):
+    """A refusal word pattern judged on the folded text with absolute-path tokens removed; a Russian refusal
+    word inside a token still refuses."""
+
+    def _match(self, text: str):
+        for token in PATH_TOKEN.findall(text):
+            hit = PATH_NEGATION.search(token)
+            if hit:
+                return hit
+        return self.rx.search(PATH_TOKEN.sub(" ", text))
+
+
 # Imperative / infinitive only: "вроде удалила" reports a past deletion, it is not a request.
 DELETE_INTENT = re.compile(
     r"\b(?:удали(?:те)?|удаляй(?:те)?|удалить|удалим|снеси(?:те)?|снести|сотри(?:те)?|стереть|"
@@ -849,8 +997,8 @@ RESTART_INTENT = re.compile(
     r"перезагружай(?:те)?|перезагрузить|перезагрузим|ребутни(?:те)?|ребутай(?:те)?)\b|"
     r"\breboot\b|\brestart\b", re.IGNORECASE)
 RESTART_MENTION = re.compile(r"перезапуск|перезапуст|перезагруз|ребут|reboot|restart", re.IGNORECASE)
-NOT_A_RESTART_GO = re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:перезап|перезагр|ребут)",
-                              re.IGNORECASE)
+NOT_A_RESTART_GO = _Folded(re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:перезап|перезагр|ребут)",
+                                      re.IGNORECASE))
 # The whole segment is a restart and nothing else: no rm, no power-off, no service stop beside it.
 RESTART_SEGMENT = re.compile(
     r"(?:sudo\s+(?:-\S+\s+)*)?(?:reboot|systemctl\s+reboot|shutdown\s+-r(?:\s+(?:now|\+\d+))?|"
@@ -891,7 +1039,10 @@ IMAGE_INTENT = re.compile(
     r"убери(?:те)?|убирай(?:те)?|снеси(?:те)?|сноси(?:те)?)\b"
     r"|\bclean\b|\bremove\b|\bdelete\b|\bprune\b", re.IGNORECASE)
 IMAGE_MENTION = re.compile(r"образ|\bimages?\b", re.IGNORECASE)
-IMAGE_REF = r"[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})"
+# A full `sha256:<64 hex>` id is exact too (owner 2026-12-06, unnamed images have no tag); a short or prefix
+# id is not: docker matches it against any image starting with it.
+IMAGE_REF = (r"(?:sha256:[0-9a-f]{64}(?![0-9A-Za-z_.-])|(?!sha256:)[a-z0-9][a-z0-9._/-]*"
+             r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64}))")
 # Read-only commands allowed beside an image removal; anything else (sh, tee, python) -> refuse.
 # Owner 2026-11-17 ("да, поправь хук"): activity-journal-guard demands the journal call in the same
 # command as the change. The journal scripts named in the local config (`journal_log_scripts`, absolute
@@ -913,9 +1064,17 @@ def _image_rm_companion(journal_scripts: tuple[str, ...]) -> re.Pattern:
 
 
 IMAGE_RM_COMPANION = _image_rm_companion(JOURNAL_LOG_SCRIPTS)
+# Owner 2026-12-06 ("да, поправь хук"): removing dangling images one id at a time only exposes the untagged parent
+# (261 removed, 252 new dangling). A dangling-only prune clears the whole chain; it never touches tagged images or
+# images a container uses. Only `docker image prune -f|--force`: no -a/--all, no --filter, and only on her own words
+# about unnamed images (a bare yes or a general "clean images" does not count).
+IMAGE_PRUNE_SEGMENT = re.compile(r"(?:sudo\s+)?docker\s+image\s+prune\s+(?:-f|--force)(?:\s+2>&1)?\s*;?")
+DANGLING_MENTION = re.compile(r"безымянн|без\s+имени|висящ|неименованн|dangling|untagged|<none>", re.IGNORECASE)
 # A plain `ssh host 'cmd'` / `ssh host "cmd"`: no options, host of safe characters only.
 # Only options that cannot run anything locally are allowed (no ProxyCommand/-F/-J/Include/Match).
-SSH_PLAIN = re.compile(r"ssh\s+(?:-o\s+(?:BatchMode=(?:yes|no)|ConnectTimeout=\d+|ServerAliveInterval=\d+|"
+# `tailscale ssh` is the route ssh-connection-guard requires for our VMs (owner 2026-11-18: a named stop on a VM
+# was refused because only `ssh` counted as plain)
+SSH_PLAIN = re.compile(r"(?:tailscale\s+)?ssh\s+(?:-o\s+(?:BatchMode=(?:yes|no)|ConnectTimeout=\d+|ServerAliveInterval=\d+|"
                        r"ServerAliveCountMax=\d+)\s+)*[A-Za-z0-9][A-Za-z0-9_.@-]*\s+(?:'[^']*'|\"[^\"]*\")\s*")
 IMAGE_RM_SEGMENT = re.compile(
     r"(?:sudo\s+)?docker\s+(?:rmi|image\s+rm)(?:\s+" + IMAGE_REF + r")+(?:\s+2>&1)?\s*;?")
@@ -928,8 +1087,14 @@ IMAGE_RM_SEGMENT = re.compile(
 STOP_INTENT = re.compile(
     r"\b(?:останови(?:те)?|остановить|остановим|останавливай(?:те)?|убей(?:те)?|убить|убьём|убивай(?:те)?|"
     r"прибей(?:те)?|прибивай(?:те)?|заверши(?:те)?|завершить|стопни(?:те)?|тормозни(?:те)?)\b|"
-    r"(?:^|[.!;:\n])\s*(?:please\s+)?(?:kill|stop|terminate)\b", re.IGNORECASE)
+    r"(?:^|[.!;:\n])\s*(?:please\s+)?(?:kill|stop|terminate)\b|"
+    # owner 2026-11-21: her own pasted `taskkill //PID …` line (alone or after «удали») is the request
+    r"(?:^|[.!;:\n])\s*(?:удали(?:те)?\s+)?taskkill\s+/{1,2}PID\b", re.IGNORECASE)
 STOP_MENTION = re.compile(r"останов|убить|убей|прибей|заверш|стопн|kill|stop|terminat", re.IGNORECASE)
+# a whole line that is nothing but her stop command: «останови taskkill //F //PID 143536»
+PASTED_STOP_LINE = re.compile(
+    r"^[ \t]*(?:(?:останови(?:те)?|убей(?:те)?|удали(?:те)?)[ \t]+)?"
+    r"taskkill(?:[ \t]+(?:/{1,2}|-)(?:F|T|PID[ \t]+\d+))+[ \t]*$", re.IGNORECASE | re.MULTILINE)
 # owner 2026-10-15 («останови <unit> и убери из автозапуска» was refused): `systemctl disable`
 # rides the stop path only on a removal imperative tied to autostart; a stop verb alone never disables.
 #   review 2026-10-15 (REJECT, fixed): a bare autostart noun passed "добавь в автозапуск", "пусть останется",
@@ -945,28 +1110,29 @@ DISABLE_INTENT = re.compile(
 DEFERRED = (r"\bрано\b|\bне\s+сейчас\b|\btoo\s+early\b|\bnot\s+now\b|завтра|\bчерез\s+(?:\d|час|минут|день|дн|недел|пол)|\bпосле\b|\bпозже|\bпотом\b|"
             r"\bв\s+(?:понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)|\bещ[её]\s+чего|"
             r"\btomorrow|\blater\b|\bafter\b|\bnext\s+(?:week|day|monday|tuesday|wednesday|thursday|friday)")
-NOT_A_DISABLE_GO = re.compile(r"\bдобав|\bвключ|\bверн|\bоставь|\bостан(?:ет|ется|утся|ься)\b|\bпусть\b|\bли\b|"
-                              r"\bуже\b|\bубрал[аи]?\b|\bпровер|\benable|\bkeep|\bre-?add|\brevert|\bundo|\bоткат|"
-                              # re-review 2026-10-15: conditional, deferred, sarcastic or excluding requests
-                              r"\bесли\b|\bкогда\b|\bконечно\b|\bпропусти|\bif\b|\bwhen\b|\bskip\b|" + DEFERRED,
-                              re.IGNORECASE)
+NOT_A_DISABLE_GO = _OwnWords(re.compile(
+    r"\bдобав|\bвключ|\bверн|\bоставь|\bостан(?:ет|ется|утся|ься)\b|\bпусть\b|\bли\b|"
+    r"\bуже\b|\bубрал[аи]?\b|\bпровер|\benable|\bkeep|\bre-?add|\brevert|\bundo|\bоткат|"
+    # re-review 2026-10-15: conditional, deferred, sarcastic or excluding requests
+    r"\bесли\b|\bкогда\b|\bконечно\b|\bпропусти|\bif\b|\bwhen\b|\bskip\b|" + DEFERRED,
+    re.IGNORECASE))
 # re-review 2026-10-15: a proposal that declines, offers an alternative or lists options proposes nothing
 # («`… disable worker` — не нужно», «не стану», «вместо», «Вариант 1:», «можно `…`, но лучше»); applies to stop
 # proposals too. Third review: judged only on the clauses around the span, not the whole line
 # («Воркер не отвечает, останавливаю: `kill 4242`» is a proposal).
-PROPOSAL_NOT_GO = re.compile(r"\bне\b|\bвместо\b|\bвариант|\bили\b|\bно\b|\bлучше\b|\bошибоч|\binstead\b|\brather\b|"
+PROPOSAL_NOT_GO = _Folded(re.compile(r"\bне\b|\bвместо\b|\bвариант|\bили\b|\bно\b|\bлучше\b|\bошибоч|\binstead\b|\brather\b|"
                              r"\boption\b|\bor\b|\bbut\b|\bbetter\b|\balternatively\b|\botherwise\b|\bcould\b|"
                              r"\bwrong\b|\bincorrect\b|"
                              # fifth review: a past report, a question about the past, a rollback/reference line
                              r"\bзапускал|\bсделал|\bвыполнил|\bбыло\b|\bran\b|\bdid\b|\bdone\b|\bearlier\b|"
-                             r"\bwon'?t\b|\bnot\b", re.IGNORECASE)
+                             r"\bwon'?t\b|\bnot\b", re.IGNORECASE))
 # fifth review: a rollback or reference line anywhere on the line is documentation, not a proposal
-REFERENCE_LINE = re.compile(r"\brollback\b|\bоткат|\bсправк|\breference\b|\brunbook\b", re.IGNORECASE)
+REFERENCE_LINE = _Folded(re.compile(r"\brollback\b|\bоткат|\bсправк|\breference\b|\brunbook\b", re.IGNORECASE))
 # fifth review: a bare yes to a disable needs my proposal to state the removal, not ask about the command
 DISABLE_PROPOSAL_VERB = re.compile(r"\bубер|\bубра|\bотключ|\bвыключ|\bсниму|\bremov|\bdisabl", re.IGNORECASE)
 # an instruction for the owner to run it herself, or a statement about what a command does
-INSTRUCTION_LINE = re.compile(r"\bвыполни|\bзапусти|\bу\s+себя\b|\bсама\b|\byourself\b|\byou\s+can\s+run\b|"
-                              r"\brun\s+this\b|\bкоманда\b|\bthe\s+command\b", re.IGNORECASE)
+INSTRUCTION_LINE = _Folded(re.compile(r"\bвыполни|\bзапусти|\bу\s+себя\b|\bсама\b|\byourself\b|\byou\s+can\s+run\b|"
+                                      r"\brun\s+this\b|\bкоманда\b|\bthe\s+command\b", re.IGNORECASE))
 _CLAUSE_SPLIT = re.compile(r"[,.;:!?—–]|\s-\s")
 
 
@@ -996,12 +1162,34 @@ _DIS_FROM = r"из\s+автозапуска"
 # the check does not enforce, and an alias equal to a unit name would name the unit outside the request
 _DIS_WHERE = r"(?:\s+на\s+(?:(?!(?:не|ни|кроме)\b)[\w-]+\s+){0,2}(?:сервере|машине|хосте|компьютере|виртуалке))?"
 # fourth review 2026-10-15: cancellations anywhere, numbered options and "could" voids a proposal or a request
-CANCEL_WORDS = re.compile(r"\bотбой\b|\bотмен|\bхотя\s+нет\b|\bстоп\b|\bне\s+дела|\bcancel|\babort\b|\bnever\s*mind\b",
-                          re.IGNORECASE)
-OPTION_LIST = re.compile(r"(?m)^\s*\d+[.)]\s|\s\d\)\s|\bpick\s+one\b|\bвыбира|\bкакой\b|\bwhich\b", re.IGNORECASE)
+CANCEL_WORDS = _Folded(re.compile(r"\bотбой\b|\bотмен|\bхотя\s+нет\b|\bстоп\b|\bне\s+дела|\bcancel|\babort\b|"
+                                  r"\bnever\s*mind\b", re.IGNORECASE))
+OPTION_LIST = _Folded(re.compile(r"(?m)^\s*\d+[.)]\s|\s\d\)\s|\bpick\s+one\b|\bвыбира|\bкакой\b|\bwhich\b",
+                                 re.IGNORECASE))
 
 
-def unit_disable_requested(prompt: str, unit: str) -> bool:
+def ssh_target_hosts(cmd: str) -> set[str]:
+    """Hosts (user@ stripped, lower case) the command's `ssh host '...'` / `tailscale ssh host '...'` segments reach."""
+    out: set[str] = set()
+    for seg in (s.strip() for s in split_segments(executable_text(cmd))):
+        try:
+            toks = shlex.split(seg, posix=True)
+        except ValueError:
+            continue
+        if toks[:2] == ["tailscale", "ssh"]:
+            toks = toks[1:]
+        if len(toks) >= 3 and toks[0] == "ssh" and not toks[1].startswith("-"):
+            out.add(toks[1].rsplit("@", 1)[-1].lower())
+    return out
+
+
+_DIS_UNIT = r"[A-Za-z][\w@.\-]{2,}"
+# owner 2026-11-18 («убери из автозапуска A и B на <vm>» was refused): one message may list several
+# units; each disabled unit must still be one of them (checked on the request span below)
+_DIS_UNITS = r"(?:" + _DIS_UNIT + r"(?:\s*,\s*|\s+(?:и|and)\s+))*" + _DIS_UNIT
+
+
+def unit_disable_requested(prompt: str, unit: str, hosts: set[str] | None = None) -> bool:
     """The owner's WHOLE message is one request to remove THIS unit from autostart (sixth review 2026-10-15:
     every free-text heuristic leaked - a negation after the command, reported speech across lines - so the
     request is a fixed grammar, matched against the entire message; anything else is refused)."""
@@ -1010,16 +1198,20 @@ def unit_disable_requested(prompt: str, unit: str) -> bool:
     u = re.escape(re.sub(r"\.service$", "", unit, flags=re.IGNORECASE)) + r"(?:\.service)?"
     body = (
         r"(?:(?:останови(?:те)?\s+" + u + r"\s+и\s+)?" + _DIS_V + r"\s+(?:е[её]\s+|его\s+)?" + _DIS_FROM + r"|"
-        + _DIS_V + r"\s+" + _DIS_NOUN + u + r"\s+" + _DIS_FROM + r"|"
-        + _DIS_V + r"\s+" + _DIS_FROM + r"\s+" + _DIS_NOUN + u + r"|"
-        + _DIS_V + r"\s+автозапуск\s+" + _DIS_NOUN + u + r"|"
+        + _DIS_V + r"\s+" + _DIS_NOUN + _DIS_UNITS + r"\s+" + _DIS_FROM + r"|"
+        + _DIS_V + r"\s+" + _DIS_FROM + r"\s+" + _DIS_NOUN + _DIS_UNITS + r"|"
+        + _DIS_V + r"\s+автозапуск\s+" + _DIS_NOUN + _DIS_UNITS + r"|"
         r"(?:stop\s+" + u + r",?\s+(?:then|and)\s+)?disable\s+" + u + r"|"
         r"remove\s+" + u + r"\s+from\s+(?:the\s+)?autostart)"
     )
+    # a host alias («на <vm>») must be the host the command actually reaches
+    where = r"(?:\s+на\s+(?P<host>[A-Za-z][\w.\-]*[A-Za-z0-9])|" + _DIS_WHERE + r")"
     # the first form names the unit only in its stop clause: that clause is then required
-    m = re.fullmatch(r"\s*(?:да[\s,]+)?(?:(?:please|пожалуйста)[\s,]+)?(?P<req>" + body + r")" + _DIS_WHERE
+    m = re.fullmatch(r"\s*(?:да[\s,]+)?(?:(?:please|пожалуйста)[\s,]+)?(?P<req>" + body + r")" + where
                      + r"(?:[\s,]+(?:please|пожалуйста))?\s*[.!]*\s*", prompt, re.IGNORECASE)
     if m is None:
+        return False
+    if m.group("host") and m.group("host").lower() not in (hosts or set()):
         return False
     # the unit must be named inside the request itself, not in the place tail or a politeness word
     return re.search(r"(?<![\w.\-/@])" + u + r"(?![\w\-/@.])", m.group("req"), re.IGNORECASE) is not None
@@ -1057,14 +1249,14 @@ def proposed_disable_units(answer: str) -> set[str]:
         if m and m.group(1) == m.group(2):
             out.add(m.group(2))
     return out
-NOT_A_STOP_GO = re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:останав|остан|уб[иь]|приб|стоп|тормоз|"
-                           r"заверш|трог)|"
+NOT_A_STOP_GO = _Folded(re.compile(r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:останав|остан|уб[иь]|приб|стоп|тормоз|"
+                           r"заверш|трог|taskkill|kill)|"
                            r"\bпочему\b|\bзачем\b|\bwhy\b|\bhow\b|"
                            # exclusions make the target list ambiguous (re-review 2026-10-12, finding 1)
                            r"\bкроме\b|\bбез\b|\bно\s+не\b|\bа\s+не\b|\bexcept\b|\bbut\b|\bnot\b|\bexcluding\b|"
                            # review 2026-10-15: conditional, deferred, sarcastic or skipping requests are no go-ahead
                            r"\bесли\b|\bкогда\b|\bконечно\b|\bпропусти|\bif\b|\bwhen\b|\bskip\b|" + DEFERRED,
-                           re.IGNORECASE)
+                           re.IGNORECASE))
 _PID = r"(?!1\b)[1-9]\d*"
 _TK_FLAG = r"(?:/{1,2}|-)[TF]\b"        # git-bash needs //T, cmd takes /T
 _TK_PID = r"(?:/{1,2}|-)PID"
@@ -1113,10 +1305,10 @@ STOP_COMPANION = re.compile(
     # owner 2026-10-29: the exit code and the unit state right after a stop
     r"echo\s+[\w=.:-]*\$\?|systemctl\s+(?:is-active|is-enabled|is-failed)(?:\s+[A-Za-z][\w@.\-]{2,})+)\s*;?")
 # Anything that makes the request not a plain go-ahead: negation, "keep", "no", a question.
-NOT_A_GO = re.compile(
+NOT_A_GO = _OwnWords(re.compile(
     r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+|смей\s+)?(?:удал|снос|снес|стир|сотр|трог|чист|убир|замен|перезапис)|"
     r"\bнельзя\b|\bнет\b|\bоставь|\bпогоди|\bподожди|\bdon'?t\b|\bdo\s+not\b|\bnever\b|\bkeep\b|\bno\b|\?",
-    re.IGNORECASE)
+    re.IGNORECASE))
 # "убери X из файла" / "remove the print from train.py" edits a file; only a full path counts then.
 FROM_PHRASE = re.compile(r"\s(?:из|изо|from|out\s+of)\s", re.IGNORECASE)
 # My answer only has to be ABOUT deleting (a proposal "Удалю X - подтверди"); the request must ask.
@@ -1130,14 +1322,42 @@ CONFIRM_ONLY = re.compile(
 # the one delete proposal format is a line starting «Удаление» followed by a fenced block of full paths.
 # A bare yes to an answer with that block approves exactly those paths (drive-root entries and files
 # included); paths mentioned elsewhere in the answer do not count, and the irreplaceable still needs her words.
-DELETE_BLOCK = re.compile(r"^[ \t>*_#]*удаление\b[^\n]*\n[ \t]*```[^\n]*\n(.*?)\n[ \t]*```",
-                          re.IGNORECASE | re.MULTILINE | re.DOTALL)
+DELETE_LEAD = re.compile(r"^[ \t>*_#]*удаление\b", re.IGNORECASE)
+# Owner 2026-12-18 («не на получение "да" от меня, а на формирование списка на удаление с текстом «удали» в
+# начале, чтобы я копировала и отправляла»): the copy-ready shape is a fenced block whose first line is the
+# word «удали»; she copies the whole block and sends it, so her message is her own «удали» + every path.
+COPY_LEAD = re.compile(r"^[ \t]*удали(?:те)?[ \t]*:?[ \t]*$", re.IGNORECASE)
+FENCE_LINE = re.compile(r"^[ \t]*```")
+
+
+def _fenced_blocks(text: str) -> list[tuple[str, list[str]]]:
+    """(line before the opening fence, body lines) of every fenced block, read line by line with an
+    open/closed state (review PR 132: a regex let the closer of one block open the next, so prose after
+    it counted as a block). An unterminated block is not a block."""
+    out, before, body, prev = [], "", None, ""
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if body is None:
+            if FENCE_LINE.match(line):
+                before, body = prev, []
+            prev = line
+        elif FENCE_LINE.match(line):
+            out.append((before, body))
+            body, prev = None, ""
+        else:
+            body.append(line)
+    return out
 
 
 def delete_block(answer: str) -> str | None:
-    """The full-path lines of the last «Удаление» block in my answer, or None when there is none."""
-    blocks = DELETE_BLOCK.findall(answer or "")
-    return blocks[-1] if blocks else None
+    """The full-path lines of the last proposal block in my answer: a block right under a line starting
+    «Удаление», or a copy-ready block whose first line is «удали». None when there is none."""
+    found = None
+    for before, body in _fenced_blocks(answer or ""):
+        if body and COPY_LEAD.match(body[0]):
+            found = "\n".join(body[1:])
+        elif DELETE_LEAD.match(before):
+            found = "\n".join(body)
+    return found
 
 
 # "да /full/path" to my proposal: a go-ahead that names exactly what it covers (owner 2026-10-11).
@@ -1164,8 +1384,8 @@ RELOCATE_REF = re.compile(r"relocate-list:\s*(\S+?\.txt)\s+sha256:([0-9a-fA-F]{1
 RELOCATE_SCRIPT = LIST_SCRIPT.parent / "relocate_from_list.py"
 RELOCATE_INTENT = re.compile(r"перен[её]с|перенос|перемест|разлож|раскладыва|relocate|\bmove\b", re.IGNORECASE)
 RELOCATE_SEP = " => "
-RELOCATE_NOT = re.compile(r"(?<!\w)(?:не|нет|ни|стоп|погоди|подожди|оставь|not|no|don'?t|wait)(?!\w)|\?",
-                          re.IGNORECASE)
+RELOCATE_NOT = _OwnWords(re.compile(r"(?<!\w)(?:не|нет|ни|стоп|погоди|подожди|оставь|not|no|don'?t|wait)(?!\w)|\?",
+                                    re.IGNORECASE))
 
 
 # Owner decision 2026-10-11: "a general yes, without naming files, works for everything
@@ -1651,9 +1871,24 @@ def read_deletion_list(path: str, sha: str) -> tuple[list[str] | None, str]:
 def list_pasted_by_owner(prompt: str) -> bool:
     """Owner 2026-11-01 («ты мне даёшь список, я его копирую, пишу там же удали — и ты всё удаляешь»):
     her own message asks to delete, without negation or question. Whether it pastes every listed path
-    is checked per entry; then the list need not have been shown first."""
+    is checked per entry; then the list need not have been shown first. Her copy of my list line is not a
+    paste of the paths (list_ref_go)."""
     return (bool(DELETE_INTENT.search(prompt)) and not NOT_A_GO.search(prompt)
-            and not CONFIRM_ONLY.fullmatch(prompt))
+            and not CONFIRM_ONLY.fullmatch(prompt) and list_ref_go(prompt) is None)
+
+
+def list_ref_go(prompt: str) -> set[tuple[str, str]] | None:
+    """Owner 2026-12-19: her message is only `deletion-list: <path> sha256:<hex>` line(s), alone or with
+    «удали» or a bare go-ahead. Returns the (list, digest) pairs she sent, else None. It approves like a bare
+    yes to the answer that showed that line: the digest binds the content, the irreplaceable still needs her
+    own words."""
+    refs = LIST_REF.findall(prompt)
+    if not refs:
+        return None
+    rest = LIST_REF.sub(" ", prompt).strip()
+    if rest and not (CONFIRM_ONLY.fullmatch(rest) or COPY_LEAD.fullmatch(rest)):
+        return None
+    return {(_list_key(p), s.lower()) for p, s in refs}
 
 
 def _pasted_lines(prompt: str) -> set[str]:
@@ -1690,10 +1925,14 @@ def list_delete_request(cmd: str, prompt: str, answer: str) -> tuple[list[tuple[
     if not same:
         return None, f"only {LIST_SCRIPT.as_posix()} may act on a deletion list"
     path, sha = argv[2], argv[4]
+    sent = list_ref_go(prompt)
     pasted = list_pasted_by_owner(prompt)
-    if not pasted and not CONFIRM_ONLY.fullmatch(prompt):
-        return None, ("a list delete needs a bare go-ahead to the answer that showed the list, "
-                      "or her own request to delete that pastes every listed path")
+    if sent is not None:
+        if (_list_key(path), sha.lower()) not in sent:
+            return None, "the deletion-list line in her message names another list or digest"
+    elif not pasted and not CONFIRM_ONLY.fullmatch(prompt):
+        return None, ("a list delete needs a bare go-ahead (or «удали» with the shown deletion-list line) to "
+                      "the answer that showed the list, or her own request to delete that pastes every listed path")
     shown = {(_list_key(p), s.lower()) for p, s in LIST_REF.findall(answer)}
     if not pasted and (_list_key(path), sha.lower()) not in shown:
         return None, "this list and digest were not shown in my last answer"
@@ -1767,28 +2006,93 @@ def _tail_entries(path: Path):
                     yield e
 
 
+# owner 2026-11-21: her pasted stop line came with fullwidth slashes (U+FF0F, `／／F ／／PID n`) and was
+# refused; fullwidth ASCII forms in her words are read as plain ASCII.
+FULLWIDTH_ASCII = {c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}
+
+
 def _human_text(e) -> str | None:
+    text = _human_text_raw(e)
+    # fourth review PR 136: no Unicode normalization here; `cafe` + U+0301 and `café` are two names on disk
+    return text.translate(FULLWIDTH_ASCII) if text is not None else None
+
+
+def _plain_letters(text: str, joined: bool = False) -> str:
+    """Third review PR 136: «не\u200bудаляй» and a combining mark inside «не» hid a negation. For the refusal,
+    hesitation and question checks only (every _Folded pattern) her text is read decomposed, and a format
+    character (zero-width, bidi) or a combining mark is read as a space, or with joined=True as nothing. Both
+    readings are checked: «н\u0301е» needs the joined one, «о\u0301не трогай» the spaced one (fourth review).
+    Paths and names are matched against her text without this folding (security review of bc85039: `cafe` +
+    U+0301 folded to `cafe` would have named another path)."""
+    gap = "" if joined else " "
+    out: list[str] = []
+    for c in unicodedata.normalize("NFD", text):
+        cat = unicodedata.category(c)
+        if cat not in ("Cf", "Mn"):
+            out.append(c)
+        elif cat == "Mn" and out and unicodedata.normalize("NFC", out[-1] + c) in _KEPT_MARKED:
+            out[-1] = unicodedata.normalize("NFC", out[-1] + c)  # й and ё are letters of their own
+        else:
+            out.append(gap)
+    return "".join(out)
+
+
+# A mark on a letter is not a letter («к\u0301акой» reads «какой»), except where it makes a Russian letter of its own.
+_KEPT_MARKED = frozenset("йЙёЁ")
+
+
+def _human_text_raw(e) -> str | None:
     """Text of an owner message: a typed turn, or a message the owner sent while I was working
     (host-written `queued_command` attachment, origin.kind=human). Task notifications and
     cross-session messages carry another origin or isMeta and never count (owner 2026-10-11)."""
     if _is_human_prompt(e):
-        return _entry_text(e["message"].get("content"))
+        return _entry_text(_without_reminder_blocks(e["message"].get("content")))
     a = e.get("attachment") if e.get("type") == "attachment" and not e.get("isSidechain") else None
     origin = a.get("origin") if isinstance(a, dict) else None
     if (isinstance(a, dict) and a.get("type") == "queued_command" and a.get("commandMode") == "prompt"
             and isinstance(origin, dict) and origin.get("kind") == "human" and not a.get("isMeta")
             and isinstance(a.get("prompt"), (str, list))):
-        # owner 2026-10-28: the host also writes the prompt as content blocks (a reminder plus her text).
-        # A reminder block is dropped whole: a closing tag quoted inside it must not end the strip early.
-        prompt = a["prompt"]
-        if isinstance(prompt, list):
-            prompt = [b for b in prompt if not (isinstance(b, dict) and isinstance(b.get("text"), str)
-                                                and b["text"].lstrip().startswith("<system-reminder>"))]
-        return _entry_text(prompt)
+        return _entry_text(_without_reminder_blocks(a["prompt"]))
     return None
 
 
-HOST_MARKUP = re.compile(r"<system-reminder>.*?</system-reminder>|<!--.*?-->", re.DOTALL)
+def _without_reminder_blocks(content):
+    """owner 2026-10-28 (queued) and 2026-12-19 (typed): the host writes her prompt as content blocks, a
+    reminder with other sessions' reports plus her text. In a block that starts with a reminder, everything
+    up to the LAST closing tag is the host's: a closing tag quoted inside a reminder must not end it early and
+    leave its «?» or «удали» as her words. Fourth review: text after the last closing tag is hers (7 of 4073
+    reminder-led blocks in 400 transcripts, 2026-12-19, carry her words there), so it is kept. Fifth review:
+    text outside whole reminders before that tag may be hers too (a pasted `</system-reminder>`); it is kept
+    when it holds a refusal, so it can only refuse."""
+    if not isinstance(content, list):
+        return content
+    out = []
+    for b in content:
+        text = b.get("text") if isinstance(b, dict) else None
+        if isinstance(text, str) and text.lstrip().startswith("<system-reminder>"):
+            head, closed, tail = text.rpartition("</system-reminder>")
+            stray = WHOLE_REMINDER.sub(" ", head + closed) if closed else text
+            if any(rx.search(stray) for rx in _refusal_patterns()):
+                tail = stray + "\n" + tail
+            elif not closed or not tail.strip():   # unclosed: all the host's
+                continue
+            b = {**b, "text": tail}
+        out.append(b)
+    return out
+
+
+WHOLE_REMINDER = re.compile(r"<system-reminder>(?:(?!</?system-reminder>).)*</system-reminder>|</?system-reminder>",
+                            re.DOTALL)
+
+
+def _refusal_patterns() -> tuple:
+    return (NOT_A_GO, NOT_A_DISABLE_GO, RELOCATE_NOT, NOT_A_RESTART_GO, NOT_A_STOP_GO, STOP_LINE_NOT,
+            NOT_A_MOVE_GO, CANCEL_WORDS, ROW_KEEP)
+
+
+# review PR 136: only the host's own markers (`<!-- reply 1 -->`, `<!-- reply -->`, `<!-- attach -->`, counted in
+# transcripts 2026-12-19); a comment she types (`<!-- не трогай -->`) stays her words
+HOST_MARKUP = re.compile(r"<system-reminder>.*?</system-reminder>|<!--\s*(?:reply(?:\s+\d+)?|attach)\s*-->", re.DOTALL)
 
 
 def _split_reply(text: str) -> tuple[str, str]:
@@ -1872,12 +2176,13 @@ def expand_owner_list_files(prompt: str, ts: str) -> tuple[str, str]:
     boundary stated in rules/deletion-confirm-and-verify.md). Returns (prompt with the lines appended,
     why a named file or line was not used); the caller feeds that only to the path-deletion branches."""
     # «удали C:\x\notes.txt» deletes that file; only «по списку / из файла» reads it as a list
-    words = OWNER_LIST_FILE.sub(" ", prompt)  # «list» inside a path name is not her wording
+    named = LIST_REF.sub(" ", prompt)  # my `deletion-list:` line copied back is judged by list_ref_go
+    words = OWNER_LIST_FILE.sub(" ", named)  # «list» inside a path name is not her wording
     if not DELETE_INTENT.search(words) or NOT_A_GO.search(words) or not OWNER_LIST_WORD.search(words):
         return prompt, ""
     sent = parse_ts(ts)
     extra, why = [], ""
-    for m in OWNER_LIST_FILE.finditer(prompt):
+    for m in OWNER_LIST_FILE.finditer(named):
         name = m.group(0).strip()
         try:
             raw = Path(name.replace("\\", "/")).expanduser()
@@ -2109,6 +2414,11 @@ OFFER_LEAD = re.compile(
     re.IGNORECASE)
 
 
+# owner 2026-10-30: a condition in the sentence that leads into an offer voids it
+LEAD_IN_CONDITION = _Folded(re.compile(r"\bесли\b|\bif\b|\bкогда\b|\bwhen\b|\bиначе\b|\botherwise\b|\bunless\b|"
+                                       r"\bв\s+случае\b|\bin\s+case\b", re.IGNORECASE))
+
+
 def _offered_spans(text: str, strict: bool) -> list[str]:
     """Code spans my answer offers. strict (a bare yes): the span ends its line, the text before it on that line
     ends with OFFER_LEAD, the previous line sets no condition and the next line does not take it back."""
@@ -2130,8 +2440,7 @@ def _offered_spans(text: str, strict: bool) -> list[str]:
             # owner 2026-10-30: only the sentence that leads into the offer can set its condition; an
             # earlier sentence of the paragraph ("хук пропускает, только если ...") explains, not conditions
             lead_in = re.split(r"(?<=[.!?…])\s+", prev.strip())[-1]
-            if re.search(r"\bесли\b|\bif\b|\bкогда\b|\bwhen\b|\bиначе\b|\botherwise\b|\bunless\b|\bв\s+случае\b|"
-                         r"\bin\s+case\b", lead_in, re.IGNORECASE) or (
+            if LEAD_IN_CONDITION.search(lead_in) or (
                     nxt and (PROPOSAL_NOT_GO.search(nxt) or NOT_A_GO.search(nxt.replace("?", " "))
                              or CANCEL_WORDS.search(nxt))):
                 continue
@@ -2192,21 +2501,28 @@ def stop_forced(cmd: str) -> set[str]:
 
 # the owner asks for a forced kill in words (else her "останови" approves only what a SIGTERM would do)
 FORCE_WORDS = re.compile(r"\b(?:убей(?:те)?|убить|убьём|убивай(?:те)?|прибей(?:те)?|прибивай(?:те)?|принудительно|насильно|force|sigkill)\b|"
-                         r"(?:^|[.!;:\n])\s*(?:please\s+)?kill\b|\s-9\b", re.IGNORECASE)
+                         r"(?:^|[.!;:\n])\s*(?:please\s+)?kill\b|\s-9\b|"
+                         # owner 2026-11-21: her own pasted `taskkill //F //PID ...` line is the forced ask itself
+                         r"\btaskkill\b[^\n]*\s(?:/{1,2}|-)F\b", re.IGNORECASE)
 
 
-def stop_only(cmd: str) -> bool:
+def stop_shape(cmd: str) -> bool:
     """True when every destructive part of cmd (ssh unwrapped) is a plain process/unit stop, there is at
-    least one, everything else is read-only, and no target is the box's own access/tunnel/mount daemon."""
+    least one, and everything else is read-only. Says nothing about WHAT is stopped (see stop_only)."""
     if not _only_segments(cmd, STOP_SEGMENT, STOP_COMPANION):
         return False
     try:
-        targets = stop_targets(cmd)
+        return bool(stop_targets(cmd))
     except ValueError:
         return False
-    # residual risk (documented): a pid is checked only for being named, not resolved to its process here
-    if not targets:
+
+
+def stop_only(cmd: str) -> bool:
+    """stop_shape, and no target is the box's own access/tunnel/mount daemon."""
+    if not stop_shape(cmd):
         return False
+    # residual risk (documented): a pid is checked only for being named, not resolved to its process here
+    targets = stop_targets(cmd)
     # review 2026-10-29: a unit is a service, by name or with .service; every other unit type (target,
     # slice, scope, socket, mount, timer ...) is refused instead of listing the dangerous ones
     try:
@@ -2238,6 +2554,11 @@ def image_rm_only(cmd: str) -> bool:
     return _only_segments(cmd, IMAGE_RM_SEGMENT, IMAGE_RM_COMPANION)
 
 
+def image_prune_only(cmd: str) -> bool:
+    """True when every destructive part of cmd (ssh unwrapped) is a dangling-only `docker image prune -f`."""
+    return _only_segments(cmd, IMAGE_PRUNE_SEGMENT, IMAGE_RM_COMPANION)
+
+
 def _only_segments(cmd: str, allowed: re.Pattern, companions: re.Pattern | None = None) -> bool:
     """companions: when given, every non-destructive segment must match it too (review 2026-10-12:
     an image removal piped into sh passed because harmless-looking tails were never inspected)."""
@@ -2255,7 +2576,7 @@ def _only_segments(cmd: str, allowed: re.Pattern, companions: re.Pattern | None 
         if remote:
             # review 2026-10-12: ssh options can run a local command (ProxyCommand, -F config with
             # Match exec, quote-split keywords), so for every owner-approved rule only a bare `ssh host '...'`
-            if not SSH_PLAIN.fullmatch(seg):
+            if not (SSH_PLAIN.fullmatch(seg) or mux_plain(seg)):
                 return False
             if not _only_segments(remote, allowed, companions):
                 if any_match(remote, DESTRUCTIVE_INTENT) or delete_targets(remote) is not None:
@@ -2315,6 +2636,30 @@ def _restart_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[
     return True, "restart"
 
 
+# any negation next to her pasted stop line (owner 2026-11-21)
+STOP_LINE_NOT = _Folded(re.compile(r"\bне\b|\bнет\b|\bпогоди|\bподожди|\bоставь|\bdon'?t\b|\bno\b", re.IGNORECASE))
+
+
+def _owner_only_stop(cmd: str, prompt: str, answer: str) -> tuple[bool, str]:
+    """A stop of the box's own access/tunnel/mount daemon: never an agent's step, whatever she answers.
+
+    Owner 2026-12-28 («таких противоречий быть не должно»): she said yes to stopping a named
+    tailscale unit, this guard refused with "no protected daemon", and stop-phrase-guard told the
+    agent to run it itself. The refusal stands. When she was told the name and did not object, it
+    starts with OWNER_ONLY_STEP, and stop-phrase-guard accepts handing her exactly that command.
+    """
+    if NOT_A_GO.search(prompt) or NOT_A_STOP_GO.search(prompt):
+        return False, "the request negates, hesitates or asks a question"
+    unnamed = [t for t in stop_targets(cmd) if not re.search(
+        r"(?<![\w.\-/~:])" + re.escape(t.removesuffix(".service")) + r"(?:\.service)?(?![\w\-/]|\.\w)",
+        f"{prompt}\n{answer}")]
+    if unnamed:
+        return False, ("an access service of the machine (ssh, tailscale, tunnel, network, mounts) is never stopped "
+                       "by an agent, and her yes does not change that; the last exchange with the owner does not "
+                       f"name: {', '.join(unnamed)}")
+    return False, OWNER_ONLY_STEP
+
+
 def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[bool, str]:
     """A stop passes on the owner's own request to stop/kill, or on a bare yes to my proposal to stop."""
     if event.get("tool_name") == "PowerShell":   # fifth review: there `kill` is Stop-Process; no Windows path yet
@@ -2322,9 +2667,17 @@ def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[boo
     if CONFIRM_ONLY.fullmatch(prompt):
         if not STOP_MENTION.search(answer) and not proposed_disable_units(answer):
             return False, "a bare 'yes' to an answer that proposed no stop"
+    elif pasted := PASTED_STOP_LINE.findall(prompt):
+        # owner 2026-11-21 («хук поправить может надо? на что он там жалуется?» + her stop line was refused):
+        # her own pasted stop line is the request; a question on another line is about something else,
+        # but a stop negation or condition anywhere still refuses.
+        rest = PASTED_STOP_LINE.sub("", prompt)
+        if NOT_A_STOP_GO.search(rest) or STOP_LINE_NOT.search(rest):
+            return False, "the request negates, hesitates or asks a question"
+        prompt = "\n".join(pasted)
     elif NOT_A_GO.search(prompt) or NOT_A_STOP_GO.search(prompt):
         return False, "the request negates, hesitates or asks a question"
-    elif not STOP_INTENT.search(prompt) and not (
+    if not CONFIRM_ONLY.fullmatch(prompt) and not STOP_INTENT.search(prompt) and not (
             DISABLE_INTENT.search(prompt)
             and not re.search(r"\b(?:kill|pkill|killall|taskkill|systemctl\s+stop)\b", cmd, re.IGNORECASE)):
         return False, "the latest request does not ask to stop a process"
@@ -2354,7 +2707,8 @@ def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[boo
         elif not DISABLE_INTENT.search(prompt) or NOT_A_DISABLE_GO.search(prompt) or CANCEL_WORDS.search(prompt):
             return False, "systemctl disable needs a request to remove the unit from autostart"
         else:
-            unasked = [u for u in disabled if not unit_disable_requested(prompt, u)]
+            hosts = ssh_target_hosts(cmd)
+            unasked = [u for u in disabled if not unit_disable_requested(prompt, u, hosts)]
             if unasked:
                 return False, f"the request does not remove these units from autostart: {', '.join(unasked)}"
     # /T kills the whole tree: only when my proposal itself wrote taskkill with /T (review 2026-10-13)
@@ -2402,6 +2756,26 @@ def _stop_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[boo
     except OSError:
         return False, "cannot write the approval audit record"
     return True, "process stop"
+
+
+def _image_prune_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[bool, str]:
+    """A dangling-only prune passes only on the owner's own request that names unnamed images."""
+    if CONFIRM_ONLY.fullmatch(prompt):
+        return False, "a bare 'yes' does not approve an image prune; the request must name unnamed images"
+    if NOT_A_GO.search(prompt):
+        return False, "the request negates, hesitates or asks a question"
+    if not (IMAGE_INTENT.search(prompt) and IMAGE_MENTION.search(prompt) and DANGLING_MENTION.search(prompt)):
+        return False, "the latest request does not ask to remove unnamed (dangling) images"
+    try:
+        APPROVAL_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with APPROVAL_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+                                 "session": event.get("session_id"), "action": "docker-image-prune-dangling",
+                                 "request": prompt[:300], "command": cmd[:500]},
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        return False, "cannot write the approval audit record"
+    return True, "dangling docker image prune"
 
 
 def _image_rm_approval(cmd: str, prompt: str, answer: str, event: dict) -> tuple[bool, str]:
@@ -2478,6 +2852,74 @@ def _db_drop_approval(names: list[str], cmd: str, prompt: str, event: dict) -> t
     return True, "database drop"
 
 
+# Owner 2026-11-19 («Да, поправь хук»: «удали тестовую группу, учётку и черновик» was refused, a row delete
+# never passed). A row is removed only by its id, every (table, id) named: in her own message, or in the
+# «Удаление» block of my answer she said a bare yes to. Only one shape, one row per -c:
+# `[docker exec [-i] C] psql [opts] [-1] -c "DELETE FROM table WHERE id = N" [-c ...]`. The backup before it
+# stays the agent's step (deletion-confirm-and-verify): the hook cannot see a remote dump.
+ROW_TABLE = r"[A-Za-z_][A-Za-z0-9_]{0,62}"
+ROW_DELETE_SQL = r"DELETE\s+FROM\s+(" + ROW_TABLE + r")\s+WHERE\s+id\s*=\s*(\d{1,18})\s*;?"
+ROW_DELETE_C = r"-c\s+(?:\"" + ROW_DELETE_SQL + r"\"|'" + ROW_DELETE_SQL + r"')"
+ROW_DELETE_SEGMENT = re.compile(
+    r"(?:docker\s+exec\s+(?:-i\s+)?[\w.-]+\s+)?psql"
+    r"(?:\s+(?:-U\s*[\w-]+|-p\s*\d+|-X|-q|-1|-v\s+ON_ERROR_STOP=1|-P\s+pager=off))*"
+    r"\s+-d\s*(" + DB_NAME + r")"
+    r"(?:\s+(?:-U\s*[\w-]+|-p\s*\d+|-X|-q|-1|-v\s+ON_ERROR_STOP=1|-P\s+pager=off))*"
+    r"(?:\s+" + ROW_DELETE_C + r")+(?:\s+2>&1)?\s*;?", re.IGNORECASE)
+# review 2026-11-19: no -h (the host is the ssh target) and -d is required and must be named too, so a named
+# `t 1` cannot be removed from another database; «сохрани/keep» next to a row also voids the request
+ROW_KEEP = _Folded(re.compile(r"\bсохран|\bне\s+трог", re.IGNORECASE))
+
+
+def row_delete_targets(cmd: str) -> list[tuple[str, str]] | None:
+    """(table, id) pairs, plus ("database", name) for each -d, when every destructive part of cmd (ssh
+    unwrapped) is a psql -d DB -c "DELETE FROM t WHERE id = N"."""
+    cmd = re.sub(r"\s+#\s*claude-bypass\s*:\s*destructive\s*$", "", cmd, flags=re.IGNORECASE)
+    if not _only_segments(cmd, ROW_DELETE_SEGMENT, DB_DROP_COMPANION):
+        return None
+    text = executable_text(cmd)
+    rows = [(a or c, b or d) for a, b, c, d in re.findall(ROW_DELETE_C, text, re.IGNORECASE)]
+    dbs = sorted(set(re.findall(r"\bpsql\b[^\n]*?\s-d\s*(" + DB_NAME + r")", text)))
+    return (rows + [("database", n) for n in dbs]) if rows and dbs else None
+
+
+def _row_named(text: str, table: str, row: str) -> bool:
+    if table == "database":
+        return re.search(r"(?<![\w])" + re.escape(row) + r"(?![\w])", text) is not None
+    return re.search(r"(?<![\w])" + re.escape(table) + r"\s+(?:id\s*=?\s*)?" + row + r"(?!\d)", text,
+                     re.IGNORECASE) is not None
+
+
+def _row_delete_approval(rows: list[tuple[str, str]], cmd: str, prompt: str, answer: str,
+                         event: dict) -> tuple[bool, str]:
+    if CONFIRM_ONLY.fullmatch(prompt):
+        named_in = delete_block(answer)
+        if named_in is None:
+            return False, "a bare 'yes' approves rows only when my answer lists them in an «Удаление» or «удали» block"
+    elif NOT_A_GO.search(prompt) or ROW_KEEP.search(prompt):
+        return False, "the request negates, hesitates or asks a question"
+    elif not DB_DROP_INTENT.search(prompt):
+        return False, "the latest request does not ask to delete"
+    else:
+        named_in = prompt
+    # simplification: a parent row's ON DELETE CASCADE children are not seen here (no schema access); the
+    # agent lists them in the «Удаление» block next to the row
+    unnamed = [f"{t} {i}" for t, i in rows if not _row_named(named_in, t, i)]
+    if unnamed:
+        return False, f"rows not named as `table id`: {', '.join(unnamed)}"
+    try:
+        APPROVAL_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with APPROVAL_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+                                 "session": event.get("session_id"), "action": "row-delete",
+                                 "rows": [f"{t} {i}" for t, i in rows],
+                                 "request": prompt[:300], "command": cmd[:500]},
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        return False, "cannot write the approval audit record"
+    return True, "row delete"
+
+
 # Owner 2026-10-31 («исправь хук, это мешает работе»: «удаляй» five old branches was refused): a remote
 # branch is removed on her request when every branch is named, in her words or in my answer she said a bare yes to.
 # Only `[cd DIR &&] git push [-q] <remote> --delete|-d b...` or `<remote> :b...`, read-only ls-remote beside it.
@@ -2549,9 +2991,6 @@ DOCKER_RM_SEGMENT = re.compile(
     r"(?:sudo\s+)?docker\s+(?:(?:rm|container\s+rm|volume\s+rm)(?:\s+" + DOCKER_OBJ + r")+|"
     r"(?:rmi|image\s+rm)(?:\s+" + IMAGE_REF + r")+)(?:\s+2>&1)?\s*;?")
 DOCKER_RM_COMPANION = re.compile(r"(?:" + IMAGE_RM_COMPANION.pattern + r"|docker\s+volume\s+ls(?:\s+-q)?\s*;?)")
-# The one delete proposal format (owner 2026-11-01): a line starting «Удаление», then a fenced block.
-DOCKER_DELETE_BLOCK = re.compile(r"^[ \t>*_#]*удаление\b[^\n]*\n[ \t]*```[^\n]*\n(.*?)\n[ \t]*```",
-                                 re.IGNORECASE | re.MULTILINE | re.DOTALL)
 DOCKER_DATA_VOLUME = re.compile(r"postgres|pgdata|mysql|maria|mongo|redis|minio|backup|бэкап|dataset|датасет|"
                                 r"(?<![a-z])db(?![a-z])", re.IGNORECASE)
 
@@ -2566,9 +3005,12 @@ TRANSFER_DIRS = (".claude/transfers", ".agent/transfers", ".codex/transfers")
 
 def _ssh_host(cmd: str) -> str | None:
     try:
-        toks = shlex.split(cmd.strip(), posix=True)
+        toks = split_words(cmd.strip())
     except ValueError:
         return None
+    mux = _mux_parts(toks, 0) if toks else None
+    if mux is not None:
+        return mux[0]
     return toks[1] if len(toks) == 3 and toks[0] == "ssh" and not toks[1].startswith("-") else None
 
 
@@ -2611,6 +3053,14 @@ def docker_rm_targets(cmd: str) -> list[tuple[str, str]] | None:
     return out or None
 
 
+# Rejected 2026-12-18 after two reviews: naming a container by a part of its name (alpha -> alpha2). Every
+# blocklist of data stores and generic words leaked (mssql-prod, "кроме alpha", words from the sentence);
+# containers are named exactly, in her words or in the «Удаление» block she answered.
+PASTED_OR_FENCED = re.compile(r"<pasted_content\b.*?(?:</pasted_content\b[^>\n]*>|\Z)|```.*?(?:```|\Z)",
+                              re.IGNORECASE | re.DOTALL)
+OWNER_DELETE_PASTE = re.compile(r"\s*удали[ \t]*\n", re.IGNORECASE)
+
+
 def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, answer: str,
                         event: dict) -> tuple[bool, str]:
     names = [n for _, n in targets]
@@ -2618,22 +3068,25 @@ def _docker_rm_approval(targets: list[tuple[str, str]], cmd: str, prompt: str, a
     for n in sorted(names, key=len, reverse=True):
         words = re.sub(r"(?<![\w/.:-])" + re.escape(n) + r"(?![\w/.-])", " ", words)
     if CONFIRM_ONLY.fullmatch(prompt):
-        blocks = DOCKER_DELETE_BLOCK.findall(answer or "")
-        block = blocks[-1] if blocks else None
+        block = delete_block(answer)
         if block is None:
-            return False, "a bare 'yes' approves docker objects only from an «Удаление» block in my answer"
+            return False, "a bare 'yes' approves docker objects only from an «Удаление» or «удали» block in my answer"
         source, own = block, False
     elif NOT_A_GO.search(words):
         return False, "the request negates, hesitates or asks a question"
     elif DELETE_INTENT.search(prompt) or IMAGE_INTENT.search(prompt):
-        source, own = prompt, True
+        # review 2026-12-18: a name only inside a pasted listing or a fenced block is not her naming it
+        # ...except the «удали» block she copies from my answer and sends: its first line is «удали» (rule
+        # deletion-confirm-and-verify, «Формат предложения»); the app delivers it as a paste
+        source, own = PASTED_OR_FENCED.sub(
+            lambda m: m.group(0) if OWNER_DELETE_PASTE.match(PASTED_TAG.sub("", m.group(0))) else " ", prompt), True
     else:
         return False, "the latest request does not ask to remove docker objects"
     # a volume may be listed by its folder, /var/lib/docker/volumes/<name>
     unnamed = [n for k, n in targets if not _named(source, n) and not (
         k == "volume" and re.search(r"/volumes/" + re.escape(n) + r"(?![\w.\-/])", source))]
     if unnamed:
-        return False, f"docker objects not named in the request or the «Удаление» block: {', '.join(unnamed)}"
+        return False, f"docker objects not named in the request or the «Удаление»/«удали» block: {', '.join(unnamed)}"
     host = _ssh_host(cmd)
     copies = {n: _verified_copy(n, host, event) for k, n in targets if k == "volume" and DOCKER_DATA_VOLUME.search(n)}
     data = [n for n, proof in copies.items() if not proof]
@@ -2662,10 +3115,10 @@ TEMP_MENTION = re.compile(r"темп|\btemp\b|\btmp\b|временн", re.IGNORE
 #   review 2026-10-15 (HOLD, fixed): negations after the verb and in English, "нельзя переносить", a destination
 #   with `..` or a junction out of temp, a source behind a junction, and a bare yes to my answer that negated.
 _MOVE_VERB = r"(?:перенос|перенес|перемест|перелож|move)"
-NOT_A_MOVE_GO = re.compile(
+NOT_A_MOVE_GO = _Folded(re.compile(
     r"\bне\s+(?:надо\s+|нужно\s+|стоит\s+)?(?:" + _MOVE_VERB[3:-1] + r"|трог)|"
     r"нельзя\s+(?:\w+\s+)?" + _MOVE_VERB + r"|" + _MOVE_VERB + r"\w*(?:\s+\S+){0,4}\s+не\s+(?:надо|нужно|стоит|буду)|"
-    r"\b(?:don'?t|do\s+not|never|won'?t|will\s+not)\b|\bоставь|\?", re.IGNORECASE)
+    r"\b(?:don'?t|do\s+not|never|won'?t|will\s+not)\b|\bоставь|\?", re.IGNORECASE))
 
 
 def move_to_temp_parts(cmd: str) -> tuple[str | None, list[str], str] | None:
@@ -2768,6 +3221,18 @@ def _claude_limit(path: str) -> str | None:
 ROOT_FILE = "a file directly in a drive root - the owner must name its full path herself"
 DRIVE_CHILD = "an entry inside a folder in a drive root - the owner must name its full path herself"
 SERVER_CHILD = "a folder one level below / on a server - the owner must name its full path herself"
+SERVER_APP_DATA = "an application's data deep under /var/lib on a server - the owner must name its full path herself"
+# Owner 2026-12-05 («удали /var/lib/ci-runner/vmstore/vm-01/golden/warm-old» was refused as a protected
+# location). Inside ssh only, at least two levels below an application folder that the local config lists
+# (`server_app_data_dirs`): an allowlist, because a denylist misses databases and VM disks under other names
+# (review 2026-12-06: mongo, postgres, vz, ceph, barman ...). Private folder names stay out of this file.
+SERVER_APP_DATA_DIRS = frozenset(
+    c for c in (_CFG.get("server_app_data_dirs") or []) if isinstance(c, str) and re.fullmatch(r"[\w.-]+", c))
+
+
+def _server_app_data(t: str) -> bool:
+    m = re.match(r"^/var/lib/([^/]+)/[^/]+/[^/]+", t)
+    return bool(m and m.group(1) in SERVER_APP_DATA_DIRS)
 REMOTE_DRIVE_ROOT = "a folder directly in a drive root of a remote Windows host - the owner must name its full path herself"
 REMOTE_APP = "an application's files on a remote Windows host - her own words or a yes to the Удаление block must name the full path"
 # Owner 2026-11-07 («Поправь хук»: a trojan's files on a Windows host stayed after her «да»). Inside ssh only.
@@ -2830,6 +3295,8 @@ def target_hard_limit(target: str, recursive: bool = False, server: bool = False
         if remote and REMOTE_APP_PATH.match(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE) \
                 and not _claude_limit(t):
             return REMOTE_APP
+        if remote and _server_app_data(t) and not re.search(PROTECTED_DOT, t, re.IGNORECASE):
+            return SERVER_APP_DATA
         return "protected location"
     claude = _claude_limit(t) or (wsl and _claude_limit(f"{wsl.group(1)}:{wsl.group(2) or '/'}"))
     if claude:
@@ -2887,7 +3354,9 @@ def target_hard_limit(target: str, recursive: bool = False, server: bool = False
 # the owner names it herself in her own message (full path or its exact name) - never by a general
 # yes. Hidden folders (.ssh, .config, ...) and the standard user folders stay a hard limit.
 HOME_SYSTEM = {"desktop", "documents", "downloads", "pictures", "music", "videos", "appdata",
-               "onedrive", "snap", "bin", "lib", "go", "public"}
+               "onedrive", "snap", "bin", "lib", "public"}
+# owner 2026-11-27 («поправь хук, чтобы go удалялась»): ~/go is the Go toolchain's GOPATH (module cache,
+# build output), restored by `go mod download`; it follows the ordinary named home-child rules.
 
 
 def _home_child(target: str) -> bool:
@@ -2931,7 +3400,7 @@ def _collect_remote(cmd: str, out: set[str], local: set[str]) -> None:
 
 def _is_ssh_segment(seg: str) -> bool:
     try:
-        toks = shlex.split(seg, posix=True)
+        toks = split_words(seg)
     except ValueError:
         return False
     i = 0
@@ -3047,7 +3516,9 @@ def approved_by_owner(cmd: str, event: dict) -> tuple[bool, str]:
         return False, "no human prompt in the transcript"
     prompt, answer = req
     paths_prompt, list_why = prompt, ""
-    if OWNER_LIST_FILE.search(prompt):  # the timestamp costs a second transcript read; only for a named .txt
+    # the timestamp costs a second transcript read; only for a named .txt. Her copy of my `deletion-list:`
+    # line is not a list file she names (list_ref_go judges it against my answer).
+    if OWNER_LIST_FILE.search(LIST_REF.sub(" ", prompt)):
         full = owner_request_at(event.get("transcript_path") or "")
         paths_prompt, list_why = expand_owner_list_files(prompt, full[2] if full else "")
     ok, why = _approved_by_owner(cmd, event, prompt, answer, paths_prompt)
@@ -3063,17 +3534,24 @@ def _approved_by_owner(cmd: str, event: dict, prompt: str, answer: str, paths_pr
         ok, why = _image_rm_approval(cmd, prompt, answer, event)
         if ok:
             return ok, why
+    if image_prune_only(cmd):
+        return _image_prune_approval(cmd, prompt, answer, event)
     docker_targets = docker_rm_targets(cmd)
     if docker_targets:
         return _docker_rm_approval(docker_targets, cmd, prompt, answer, event)
     databases = db_drop_targets(cmd)
     if databases:
         return _db_drop_approval(databases, cmd, prompt, event)
+    rows = row_delete_targets(cmd)
+    if rows:
+        return _row_delete_approval(rows, cmd, prompt, answer, event)
     branches = branch_rm_targets(cmd)
     if branches:
         return _branch_rm_approval(branches, cmd, prompt, answer, event)
     if stop_only(cmd):
         return _stop_approval(cmd, prompt, answer, event)
+    if stop_shape(cmd):   # a plain stop that stop_only refused: its target is an access service
+        return _owner_only_stop(cmd, prompt, answer)
     if move_to_temp_parts(cmd):
         return _move_temp_approval(cmd, prompt, answer, event)
     moved, why, rec = relocate_list_request(cmd, prompt, answer)
@@ -3172,10 +3650,10 @@ def _approve(targets: list[tuple[str, bool]], named_in: str, from_phrase: bool,
             if not _named(own, _norm(t).rstrip("/").lower()):
                 return False, f"{t}: hard limit ({why})"
             extra = {**(extra or {}), "action": "remote-app"}
-        elif why == SERVER_CHILD:
+        elif why in (SERVER_CHILD, SERVER_APP_DATA):
             if not _named(prompt.replace("\\", "/"), _norm(t).rstrip("/")):
                 return False, f"{t}: hard limit ({why})"
-            extra = {**(extra or {}), "action": "server-child"}
+            extra = {**(extra or {}), "action": "server-child" if why == SERVER_CHILD else "server-app-data"}
         elif why in (ROOT_FILE, DRIVE_CHILD):
             # owner 2026-11-01: for DRIVE_CHILD a bare yes to my answer that lists the full path counts too
             own = (named_in if why == DRIVE_CHILD or owner_list else prompt).replace("\\", "/").lower()
@@ -3292,9 +3770,11 @@ def zombie_taskkill(cmd: str) -> dict[str, str] | None:
 
 
 def main() -> None:
+    global POWERSHELL_TOOL
     event = read_event()
     if event.get("tool_name") not in {"Bash", "PowerShell"}:
         allow()
+    POWERSHELL_TOOL = event.get("tool_name") == "PowerShell"
     cmd = bash_command(event.get("tool_input", {}))
     if not cmd:
         allow()
@@ -3345,6 +3825,14 @@ def main() -> None:
         log("INFO", "require_human_confirmation", "owner-requested-delete", hit or "", why)
         allow()
 
+    if why == OWNER_ONLY_STEP:
+        log("BLOCK", "require_human_confirmation", "owner-only-step", hit, cmd[:250])
+        block(
+            f"{OWNER_ONLY_STEP}: цель - служба доступа к машине (ssh, tailscale, туннель, сеть, диски) или "
+            "юнит, который не .service. Их агент не останавливает даже с «да» владелицы, поэтому отказ "
+            "окончательный: не повторяй команду, не ищи обход и не проси ещё одно «да». Если шаг правда нужен, "
+            "сначала скажи, что команда отключит и как вернуть, а в самом конце ответа поставь «Запусти:» и "
+            "ровно эту команду одним блоком кода, после неё ничего. stop-phrase-guard такую передачу пропускает.")
     log("BLOCK", "require_human_confirmation", "no-owner-request", hit, f"{why} | {cmd[:250]}")
     # A leftover git lock is the one deletion an agent can settle itself: the
     # tool below proves "no owner" (age + no older git process) before unlinking.
@@ -3362,10 +3850,14 @@ def main() -> None:
         f"Почему не пропущено по просьбе владельца: {why}.\n\n"
         "Удаление файла разрешается, только если ПОСЛЕДНЕЕ сообщение владельца (из журнала "
         "сессии, не из команды) просит удалить и называет каждый файл по имени, либо отвечает "
-        "«да/удаляй» на мой ответ, где эти файлы перечислены. Попроси владельца назвать файлы. "
-        "Длинный список: запиши пути в ~/.claude/state/deletion-lists/<имя>.txt, покажи владельцу "
-        "строку из `python ~/.claude/claude-code-config/scripts/delete_from_list.py <список> --show` "
-        "(deletion-list: <путь> sha256:<хэш>) и после его «да» выполни "
+        "«да/удаляй» на мой ответ, где эти файлы перечислены. Предложи удаление готовым к копированию "
+        "блоком кода: первая строка `удали`, ниже полные пути, по одному на строку (без «ответь да»); "
+        "владелица копирует блок целиком и отправляет его как своё сообщение. "
+        "Длинный список: запиши пути в ~/.claude/state/deletion-lists/<имя>.txt и всё равно покажи "
+        "владельцу полный блок `удали` + все пути (до ~300 строк), а рядом для сверки строку из "
+        "`python ~/.claude/claude-code-config/scripts/delete_from_list.py <список> --show` "
+        "(deletion-list: <путь> sha256:<хэш>). Её отправленный блок, её «да» или «удали» вместе с "
+        "этой строкой одобряют ровно этот список: выполни "
         "`python ~/.claude/claude-code-config/scripts/delete_from_list.py <список> --sha <хэш>`. "
         "Маркеры в команде, env и файлы агента не являются одобрением.\n\n"
         "Перенос папок (Move-Item/mv) внутри одного диска: строки `ИСТОЧНИК => НАЗНАЧЕНИЕ` в "

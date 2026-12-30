@@ -53,6 +53,8 @@ from safety_common import age_from_filename as _age_from_filename  # noqa: E402
 
 # A handoff written within this window counts as "fresh" for this compaction.
 HANDOFF_FRESH_MINUTES = 25
+# A chronicle written within this window counts as already updated this session.
+CHRONICLE_FRESH_MINUTES = 240
 MARKER_NAME = ".precompact-handoff-needed"
 AUTO_PROJECT_SLUG = "codex-auto"
 MAX_RECENT_ITEMS = 8
@@ -348,6 +350,49 @@ def newest_handoff_age_minutes(handoffs_dir: Path, handoff_old: Path) -> float |
     return best
 
 
+def newest_handoff_slug(handoffs_dir: Path) -> str | None:
+    """Project slug of the newest semantic handoff (its subfolder), or None."""
+    best: tuple[float, str] | None = None
+    if not handoffs_dir.exists():
+        return None
+    for p in handoffs_dir.glob("*/*.md"):
+        slug = p.parent.name
+        if slug == AUTO_PROJECT_SLUG:
+            continue
+        age = _age_from_filename(p)
+        if age is None:
+            age = (time.time() - p.stat().st_mtime) / 60
+        if best is None or age < best[0]:
+            best = (age, slug)
+    return best[1] if best else None
+
+
+def chronicle_reminder(claude_dir: Path, handoffs_dir: Path) -> str | None:
+    """Remind to append to the project's chronicle when it went quiet.
+
+    Narrow on purpose: only for a project that already keeps
+    .claude/chronicles/<slug>.md. Measured 2026-12-04 over 30 days of one hub:
+    1870 compactions, a chronicle written before only 8 of them, so lessons that
+    outlive the next handoff were not reaching the chronicle. A reminder, not a
+    block: compaction cannot and should not be vetoed.
+    """
+    slug = newest_handoff_slug(handoffs_dir)
+    if not slug:
+        return None
+    chronicle = claude_dir / "chronicles" / f"{slug}.md"
+    if not chronicle.is_file():
+        return None
+    age_min = (time.time() - chronicle.stat().st_mtime) / 60
+    if age_min < CHRONICLE_FRESH_MINUTES:
+        return None
+    return (
+        f"[precompact] CHRONICLE: project '{slug}' keeps .claude/chronicles/{slug}.md, "
+        f"last written {int(age_min // 60)} h ago. If this session made a decision, hit a dead end "
+        "or learned a gotcha, append a 3-7 line entry there right after compaction "
+        "(strategic digest, not a handoff copy; rules/session-handoff.md, Project Chronicles)."
+    )
+
+
 def main() -> int:
     event = read_event()
     trigger = str(event.get("trigger", "auto"))
@@ -363,6 +408,10 @@ def main() -> int:
 
     age = newest_handoff_age_minutes(handoffs_dir, handoff_old)
     fresh = age is not None and age < HANDOFF_FRESH_MINUTES
+    try:
+        chronicle_line = chronicle_reminder(claude_dir, handoffs_dir)
+    except Exception as exc:  # the handoff check below is the job; the reminder is extra
+        chronicle_line = f"[precompact] CHRONICLE check not run: {type(exc).__name__}"
 
     if fresh:
         # Good — a handoff already captures current state. Clear any stale marker.
@@ -375,6 +424,8 @@ def main() -> int:
             f"[precompact] OK: fresh handoff exists ({int(age)} min old). "
             f"State preserved across compaction."
         )
+        if chronicle_line:
+            print(chronicle_line)
         return 0
 
     # No fresh handoff at the overflow moment — create a best-effort draft,
@@ -412,6 +463,8 @@ def main() -> int:
         "This is the near-overflow exception in finish-the-task.md.\n"
         + "=" * 60
     )
+    if chronicle_line:
+        print(chronicle_line)
     return 0
 
 
